@@ -294,6 +294,28 @@ button {
   opacity: 0.92;
 }
 
+.cta-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  justify-content: center;
+}
+
+.shader-details .cta-group,
+.install-steps .cta-group {
+  justify-content: flex-start;
+}
+
+.cta-group--compact {
+  margin-top: 0.85rem;
+}
+
+.cta-group--compact .cta-primary,
+.cta-group--compact .cta-secondary {
+  padding: 0.55rem 1.2rem;
+  font-size: var(--text-sm);
+}
+
 .cta-primary {
   display: inline-flex;
   align-items: center;
@@ -312,6 +334,27 @@ button {
 .cta-primary:focus-visible {
   transform: translateY(-2px);
   background: #3ff0b8;
+}
+
+.cta-secondary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0.85rem 1.85rem;
+  border-radius: 999px;
+  border: 1px solid rgba(243, 244, 250, 0.4);
+  background: transparent;
+  color: var(--text);
+  font-size: var(--text-body);
+  font-weight: 600;
+  text-decoration: none;
+  transition: transform var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out);
+}
+
+.cta-secondary:hover,
+.cta-secondary:focus-visible {
+  transform: translateY(-2px);
+  border-color: var(--accent);
 }
 
 /* Shared Section Rhythm */
@@ -954,6 +997,7 @@ button {
   }
 
   .cta-primary,
+  .cta-secondary,
   .gallery-card img,
   .site-header,
   .site-nav a,
