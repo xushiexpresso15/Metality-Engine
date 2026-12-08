@@ -163,12 +163,14 @@
     dusk: {
       src: 'assets/img/dusk-aurora.webp',
       srcset: 'assets/img/dusk-aurora-sm.webp 800w, assets/img/dusk-aurora.webp 1920w',
-      alt: 'Meteor Dusk rendering northern aurora and stars above a Minecraft landscape'
+      alt: 'Meteor Dusk rendering northern aurora and stars above a Minecraft landscape',
+      icon: 'assets/img/meteor-icon.webp'
     },
     zenith: {
       src: 'assets/img/zenith-ocean.webp',
       srcset: 'assets/img/zenith-ocean-sm.webp 800w, assets/img/zenith-ocean.webp 1920w',
-      alt: 'Meteor Zenith rendering ocean reflections and volumetric clouds'
+      alt: 'Meteor Zenith rendering ocean reflections and volumetric clouds',
+      icon: 'assets/img/zenith-icon.webp'
     }
   };
 
@@ -200,6 +202,7 @@
     const lightEl = document.getElementById('spec-lighting');
     const waterEl = document.getElementById('spec-water');
     const imgEl = document.getElementById('shader-img');
+    const iconEl = document.getElementById('shader-icon');
     const capEl = document.getElementById('shader-img-caption');
 
     if (nameEl) nameEl.textContent = currentEdition === 'zenith' ? 'Meteor Zenith' : 'Meteor Dusk';
@@ -210,12 +213,15 @@
     if (waterEl) waterEl.textContent = dict[`shader.${currentEdition}.water`];
     if (capEl) capEl.textContent = dict[`shader.${currentEdition}.caption`];
 
-    if (imgEl) {
+    if (imgEl || iconEl) {
       const media = editionImages[currentEdition];
-      if (imgEl.getAttribute('src') !== media.src) {
+      if (imgEl && imgEl.getAttribute('src') !== media.src) {
         imgEl.setAttribute('src', media.src);
         imgEl.setAttribute('srcset', media.srcset);
         imgEl.setAttribute('alt', media.alt);
+      }
+      if (iconEl && iconEl.getAttribute('src') !== media.icon) {
+        iconEl.setAttribute('src', media.icon);
       }
     }
   }

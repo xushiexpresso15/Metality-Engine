@@ -108,15 +108,11 @@ button {
   flex-shrink: 0;
 }
 
-.brand-mark {
-  display: grid;
-  place-items: center;
-  width: 2rem;
-  height: 2rem;
-  border-radius: 6px;
-  background: linear-gradient(135deg, var(--coral), var(--violet) 60%, var(--accent));
-  color: var(--text);
-  font-weight: 800;
+.brand-logo {
+  width: 2.125rem;
+  height: 2.125rem;
+  object-fit: contain;
+  flex-shrink: 0;
 }
 
 .site-nav {
