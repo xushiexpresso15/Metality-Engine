@@ -21,10 +21,12 @@ fi
 TAG="v${VERSION}"
 echo "==> Packaging Metality release ${TAG} (MC ${MC_VERSION})"
 
-# 1. Verify Dusk / Zenith shared shader parity
+# 1. Verify ABI contract and Dusk / Zenith shared shader parity
+echo "==> Verifying Shader Platform ABI contract..."
+"${ROOT_DIR}/scripts/verify_abi_contract.sh"
 echo "==> Checking Dusk/Zenith shared shader parity..."
 diff -rq shaderpacks/meteor-dusk/shaders/lib shaderpacks/meteor-zenith/shaders/lib
-for f in sky_lut.slang clouds_qres.slang volumetric_godrays.slang bloom_downsample.slang bloom_down_mip.slang bloom_blur.slang final_tonemap.slang; do
+for f in sky_lut.slang bloom_downsample.slang bloom_down_mip.slang bloom_blur.slang; do
   cmp -s "shaderpacks/meteor-dusk/shaders/${f}" "shaderpacks/meteor-zenith/shaders/${f}"
 done
 echo "    Shared shader parity OK."

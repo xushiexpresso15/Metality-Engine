@@ -1,6 +1,7 @@
 package dev.metality.mc263.mixin;
 
 import com.mojang.blaze3d.vertex.QuadInstance;
+import dev.metality.mc263.shader.Mc263IrisBridge;
 import dev.metality.mc263.shader.Mc263ShaderRuntime;
 import net.minecraft.client.renderer.block.BlockAndTintGetter;
 import net.minecraft.client.renderer.block.BlockModelLighter;
@@ -41,7 +42,7 @@ public abstract class BlockModelLighterMixin {
             Direction direction,
             CallbackInfoReturnable<Float> cir
     ) {
-        if (Mc263ShaderRuntime.isDisableShadeActive()) {
+        if (Mc263ShaderRuntime.isDisableShadeActive() || Mc263IrisBridge.isOldLightingDisabled()) {
             cir.setReturnValue(1.0f);
         }
     }
@@ -58,6 +59,24 @@ public abstract class BlockModelLighterMixin {
         if (Mc263ShaderRuntime.isDisableShadeActive()) {
             this.prepareQuadFlat(level, state, pos, BlockModelLighter.CHECK_LIGHT, quad, instance);
             ci.cancel();
+        }
+    }
+
+    @Inject(method = "prepareQuadAmbientOcclusion", at = @At("RETURN"))
+    private void metality$separateAoToAlpha(
+            BlockAndTintGetter level,
+            BlockState state,
+            BlockPos pos,
+            BakedQuad quad,
+            QuadInstance instance,
+            CallbackInfo ci
+    ) {
+        if (!Mc263ShaderRuntime.isDisableShadeActive() && Mc263IrisBridge.isSeparateAoActive()) {
+            for (int i = 0; i < 4; i++) {
+                int c = instance.getColor(i);
+                int ao = (c >>> 16) & 0xFF;
+                instance.setColor(i, (ao << 24) | 0x00FFFFFF);
+            }
         }
     }
 }

@@ -8,7 +8,9 @@ import dev.metality.backend.MetalGpuDevice;
 import dev.metality.backend.MetalGpuTexture;
 import dev.metality.nativebridge.MetalityFFM;
 import dev.metality.shader.LiveShaderComposer.ComposerParams;
+import dev.metality.shader.legacy.IrisPropertiesAndOptionParser.IrisPackConfig;
 import dev.metality.shader.legacy.LegacyIrisPackLoader;
+import dev.metality.shader.legacy.LegacyIrisRuntimePack;
 import dev.metality.shader.legacy.ShaderPackArchive;
 import java.lang.foreign.MemorySegment;
 import java.nio.file.Files;
@@ -33,6 +35,7 @@ public final class UnifiedShaderPackManager implements ShaderPackService, AutoCl
 
     private volatile ShaderPackFormat activeFormat = ShaderPackFormat.UNKNOWN;
     private volatile ActivePackInfo activeLegacyInfo;
+    private volatile LegacyIrisRuntimePack activeLegacyPack;
     private volatile List<ShaderPackOption> activeOptions = List.of();
     private volatile List<ShaderPackProfile> activeProfiles = List.of();
 
@@ -73,6 +76,8 @@ public final class UnifiedShaderPackManager implements ShaderPackService, AutoCl
         this.lastOverrides = optionOverrides != null ? new LinkedHashMap<>(optionOverrides) : new LinkedHashMap<>();
 
         if (Files.exists(packRootOrZip.resolve("pack.ts"))) {
+            ShaderPackCompatibility.verifyOrThrow(packRootOrZip, ShaderPackFormat.APERTURE_TS);
+            closeActiveLegacyPack();
             this.activeLegacyInfo = null;
             ActivePackInfo rawInfo = apertureManager.loadPack(
                     packRootOrZip, screenWidth, screenHeight, internalScale, this.lastOverrides);
@@ -84,11 +89,14 @@ public final class UnifiedShaderPackManager implements ShaderPackService, AutoCl
         }
 
         if (ShaderPackArchive.looksLikeLegacyIrisPack(packRootOrZip)) {
+            ShaderPackCompatibility.verifyOrThrow(packRootOrZip, ShaderPackFormat.LEGACY_IRIS_GLSL);
             apertureManager.unloadPack();
+            closeActiveLegacyPack();
             var loaded = LegacyIrisPackLoader.load(
                     gpuDevice, packRootOrZip, screenWidth, screenHeight, internalScale, this.lastOverrides
             );
             this.activeLegacyInfo = loaded.info();
+            this.activeLegacyPack = loaded.runtimePack();
             this.activeOptions = loaded.options();
             this.activeProfiles = loaded.profiles();
             this.activeFormat = ShaderPackFormat.LEGACY_IRIS_GLSL;
@@ -112,10 +120,18 @@ public final class UnifiedShaderPackManager implements ShaderPackService, AutoCl
     @Override
     public synchronized void unloadPack() {
         apertureManager.unloadPack();
+        closeActiveLegacyPack();
         this.activeLegacyInfo = null;
         this.activeOptions = List.of();
         this.activeProfiles = List.of();
         this.activeFormat = ShaderPackFormat.UNKNOWN;
+    }
+
+    private void closeActiveLegacyPack() {
+        if (this.activeLegacyPack != null) {
+            this.activeLegacyPack.close();
+            this.activeLegacyPack = null;
+        }
     }
 
     @Override
@@ -210,6 +226,12 @@ public final class UnifiedShaderPackManager implements ShaderPackService, AutoCl
         return loadPack(lastPackPath, lastWidth, lastHeight, lastScale, merged);
     }
 
+    public void setTranslucentLayer(MetalGpuTexture translucentColor, MetalGpuTexture translucentDepth) {
+        if (activeFormat == ShaderPackFormat.APERTURE_TS) {
+            apertureManager.setTranslucentLayer(translucentColor, translucentDepth);
+        }
+    }
+
     public boolean executeWorldPipeline(
             MemorySegment optRtSceneHandle,
             MetalGpuTexture sceneColor,
@@ -220,6 +242,12 @@ public final class UnifiedShaderPackManager implements ShaderPackService, AutoCl
             return apertureManager.executeActivePack(optRtSceneHandle, sceneColor, sceneDepth, frame);
         }
         if (activeFormat == ShaderPackFormat.LEGACY_IRIS_GLSL) {
+            if (isLegacyIrisRuntimeReady()) {
+                return activeLegacyPack.executeCompositeAndFinal(
+                        sceneColor.handle(),
+                        sceneDepth != null ? sceneDepth.handle() : 0L
+                );
+            }
             return liveComposer.execute(
                     sceneColor,
                     sceneDepth,
@@ -238,6 +266,20 @@ public final class UnifiedShaderPackManager implements ShaderPackService, AutoCl
             );
         }
         return false;
+    }
+
+    public boolean isLegacyIrisRuntimeReady() {
+        return activeFormat == ShaderPackFormat.LEGACY_IRIS_GLSL
+                && activeLegacyPack != null
+                && activeLegacyPack.isReady();
+    }
+
+    public LegacyIrisRuntimePack activeLegacyPack() {
+        return activeLegacyPack;
+    }
+
+    public IrisPackConfig activeLegacyConfig() {
+        return activeLegacyPack != null ? activeLegacyPack.config() : null;
     }
 
     public LiveShaderComposer liveComposer() {
@@ -266,6 +308,7 @@ public final class UnifiedShaderPackManager implements ShaderPackService, AutoCl
 
     @Override
     public void close() {
+        closeActiveLegacyPack();
         liveComposer.close();
         apertureManager.close();
     }

@@ -14,6 +14,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.util.List;
 
 /**
  * Java 25 Project Panama (FFM API) 零開銷原生橋接層（版本無關，置於 :core 模組）。
@@ -36,6 +37,26 @@ public final class MetalityFFM {
     public static final int FORMAT_R32_SINT      = 13;
     public static final int FORMAT_RGBA32_FLOAT  = 14;
     public static final int FORMAT_RGBA16_SINT   = 15;
+    public static final int FORMAT_RGBA8_SNORM   = 16;
+    public static final int FORMAT_RG8_UNORM     = 17;
+
+    // Legacy Iris Native Pipeline Stages & Sampler Kinds
+    public static final int IRIS_STAGE_SHADOW    = 0;
+    public static final int IRIS_STAGE_GBUFFER   = 1;
+    public static final int IRIS_STAGE_DEFERRED  = 2;
+    public static final int IRIS_STAGE_COMPOSITE = 3;
+    public static final int IRIS_STAGE_FINAL     = 4;
+
+    public static final int IRIS_SAMP_COLORTEX    = 0;
+    public static final int IRIS_SAMP_DEPTHTEX    = 1;
+    public static final int IRIS_SAMP_SHADOWTEX   = 2;
+    public static final int IRIS_SAMP_SHADOWCOLOR = 3;
+    public static final int IRIS_SAMP_NOISETEX    = 4;
+    public static final int IRIS_SAMP_GTEXTURE    = 5;
+    public static final int IRIS_SAMP_LIGHTMAP    = 6;
+    public static final int IRIS_SAMP_OVERLAY     = 7;
+    public static final int IRIS_SAMP_SPECULAR    = 8;
+    public static final int IRIS_SAMP_CUSTOM      = 9;
 
     public static final int TEX_USAGE_SAMPLED       = 1 << 0;
     public static final int TEX_USAGE_RENDER_TARGET = 1 << 1;
@@ -363,6 +384,17 @@ public final class MetalityFFM {
             ValueLayout.JAVA_INT.withName("thermal_state_level")
     ); // 24 bytes
 
+    public static final MemoryLayout NATIVE_FRAME_STATS_LAYOUT = MemoryLayout.structLayout(
+            ValueLayout.JAVA_LONG.withName("last_presented_gpu_ns"),
+            ValueLayout.JAVA_LONG.withName("total_begin_wait_ns"),
+            ValueLayout.JAVA_LONG.withName("total_drawable_wait_ns"),
+            ValueLayout.JAVA_LONG.withName("total_fence_wait_ns"),
+            ValueLayout.JAVA_LONG.withName("total_command_buffers"),
+            ValueLayout.JAVA_LONG.withName("total_presented_frames"),
+            ValueLayout.JAVA_INT.withName("cbs_in_last_frame"),
+            ValueLayout.JAVA_INT.withName("reserved_pad")
+    ); // 56 bytes
+
     public static final MemoryLayout COMPOSER_UNIFORMS_LAYOUT = MemoryLayout.structLayout(
             MemoryLayout.sequenceLayout(16, ValueLayout.JAVA_FLOAT).withName("inv_proj"),
             MemoryLayout.sequenceLayout(16, ValueLayout.JAVA_FLOAT).withName("view_rot"),
@@ -382,6 +414,14 @@ public final class MetalityFFM {
             ValueLayout.JAVA_INT.withName("depth_reversed"),
             ValueLayout.JAVA_INT.withName("reserved_pad")
     ); // 272 bytes
+
+    public static final MemoryLayout IRIS_SAMPLER_BINDING_LAYOUT = MemoryLayout.structLayout(
+            ValueLayout.JAVA_INT.withName("slot"),
+            ValueLayout.JAVA_INT.withName("kind"),
+            ValueLayout.JAVA_INT.withName("index"),
+            ValueLayout.JAVA_INT.withName("flags"),
+            ValueLayout.ADDRESS.withName("custom_name_utf8")
+    ); // 24 bytes
 
     public static final MemoryLayout WORLD_FRAME_UNIFORMS_LAYOUT = MemoryLayout.structLayout(
             MemoryLayout.sequenceLayout(16, ValueLayout.JAVA_FLOAT).withName("inv_proj"),
@@ -529,6 +569,8 @@ public final class MetalityFFM {
 
     public record MslRewriteResult(String mslSource, int inlinedSamplers) {}
 
+    public record IrisSamplerBinding(int slot, int kind, int index, int flags, String customName) {}
+
     public record SharedUmaAllocation(long handle, MemorySegment cpuSegment, long gpuAddress) {}
 
     public record DeviceCapabilities(
@@ -611,6 +653,8 @@ public final class MetalityFFM {
     private final MethodHandle cmdDrawIndexedU32;
     private final MethodHandle cmdDrawIndexedInstanced;
     private final MethodHandle cmdDrawIndexedIndirect;
+    private final MethodHandle cmdMultiDrawIndexedPacked;
+    private final MethodHandle cmdMultiDrawIndexedArrays;
     private final MethodHandle cmdEndRenderPass;
     private final MethodHandle cmdClearColorDepth;
     private final MethodHandle cmdClearColorDepthRect;
@@ -643,6 +687,7 @@ public final class MetalityFFM {
     private final MethodHandle upscalerDestroy;
     private final MethodHandle packLoadDirectory;
     private final MethodHandle packExecute;
+    private final MethodHandle packSetTranslucentLayer;
     private final MethodHandle packDestroy;
 
     // Phase 3: Hardware Ray Tracing BLAS/TLAS & Voxel DDA Fallback
@@ -654,9 +699,12 @@ public final class MetalityFFM {
     private final MethodHandle rtSceneUpdateSectionV2;
     private final MethodHandle rtSceneRemoveSection;
     private final MethodHandle rtSceneClearAll;
+    private final MethodHandle rtSceneSetChunkHeightmap;
+    private final MethodHandle rtSceneRemoveChunkHeightmap;
     private final MethodHandle rtSceneSetDynamicLights;
     private final MethodHandle rtSceneSetWaterRipples;
     private final MethodHandle rtSceneSetEntityShadows;
+    private final MethodHandle rtSceneSetEntityMeshDraws;
     private final MethodHandle rtSceneRebuildTlas;
     private final MethodHandle rtSceneSyncWorldData;
     private final MethodHandle rtDispatchGi;
@@ -673,6 +721,29 @@ public final class MetalityFFM {
     private final MethodHandle composerCreate;
     private final MethodHandle composerDestroy;
     private final MethodHandle composerExecute;
+
+    // Phase 6: Native Metal Legacy Iris Multi-Pass Executor
+    private final MethodHandle irisPackCreate;
+    private final MethodHandle irisPackDestroy;
+    private final MethodHandle irisPackConfigureColortex;
+    private final MethodHandle irisPackUploadCustomTexture;
+    private final MethodHandle irisPackRegisterPass;
+    private final MethodHandle irisPackUploadBlockIdGrid;
+    private final MethodHandle irisPackHasShadowShader;
+    private final MethodHandle irisShadowBeginDraw;
+    private final MethodHandle irisShadowSnapshotOpaque;
+    private final MethodHandle irisShadowEnd;
+    private final MethodHandle irisFrameBegin;
+    private final MethodHandle irisGbufferBeginDraw;
+    private final MethodHandle irisExecuteDeferred;
+    private final MethodHandle irisExecuteCompositeAndFinal;
+    private final MethodHandle pollNativeFrameStats;
+    private final MethodHandle packSetPassProfileEnabled;
+    private final MethodHandle packResetPassProfile;
+    private final MethodHandle packDumpPassProfile;
+    public static final int ENTITY_MESH_DRAW_BYTES = 224;
+    private static final ThreadLocal<MemorySegment> FRAME_STATS_SCRATCH =
+            ThreadLocal.withInitial(() -> Arena.ofAuto().allocate(NATIVE_FRAME_STATS_LAYOUT));
 
     public MetalityFFM(Path extractedDylibPath) {
         this.libraryArena = Arena.ofShared();
@@ -787,6 +858,12 @@ public final class MetalityFFM {
         this.cmdDrawIndexedIndirect = downcall(linker, lookup, "metality_cmd_draw_indexed_indirect",
                 FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_BOOLEAN,
                         ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT));
+        this.cmdMultiDrawIndexedPacked = downcall(linker, lookup, "metality_cmd_multi_draw_indexed_packed",
+                FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_BOOLEAN,
+                        ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
+        this.cmdMultiDrawIndexedArrays = downcall(linker, lookup, "metality_cmd_multi_draw_indexed_arrays",
+                FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_BOOLEAN,
+                        ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
         this.cmdEndRenderPass = downcall(linker, lookup, "metality_cmd_end_render_pass",
                 FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
         this.cmdClearColorDepth = downcall(linker, lookup, "metality_cmd_clear_color_depth",
@@ -865,6 +942,9 @@ public final class MetalityFFM {
         this.packExecute = downcall(linker, lookup, "metality_pack_execute",
                 FunctionDescriptor.of(ValueLayout.JAVA_BOOLEAN, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
                         ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS));
+        this.packSetTranslucentLayer = downcall(linker, lookup, "metality_pack_set_translucent_layer",
+                FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                        ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG));
         this.packDestroy = downcall(linker, lookup, "metality_pack_destroy",
                 FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
 
@@ -890,11 +970,17 @@ public final class MetalityFFM {
                 FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
         this.rtSceneClearAll = downcall(linker, lookup, "metality_rt_scene_clear_all",
                 FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
+        this.rtSceneSetChunkHeightmap = downcall(linker, lookup, "metality_rt_scene_set_chunk_heightmap",
+                FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
+        this.rtSceneRemoveChunkHeightmap = downcall(linker, lookup, "metality_rt_scene_remove_chunk_heightmap",
+                FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
         this.rtSceneSetDynamicLights = downcall(linker, lookup, "metality_rt_scene_set_dynamic_lights",
                 FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
         this.rtSceneSetWaterRipples = downcall(linker, lookup, "metality_rt_scene_set_water_ripples",
                 FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
         this.rtSceneSetEntityShadows = downcall(linker, lookup, "metality_rt_scene_set_entity_shadows",
+                FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+        this.rtSceneSetEntityMeshDraws = downcall(linker, lookup, "metality_rt_scene_set_entity_mesh_draws",
                 FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
         this.rtSceneRebuildTlas = downcall(linker, lookup, "metality_rt_scene_rebuild_tlas",
                 FunctionDescriptor.of(ValueLayout.JAVA_BOOLEAN, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
@@ -938,6 +1024,66 @@ public final class MetalityFFM {
         this.composerExecute = downcall(linker, lookup, "metality_composer_execute",
                 FunctionDescriptor.of(ValueLayout.JAVA_BOOLEAN, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
                         ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS));
+
+        // Phase 6: Native Metal Legacy Iris Multi-Pass Executor
+        this.irisPackCreate = downcall(linker, lookup, "metality_iris_pack_create",
+                FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                        ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                        ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT));
+        this.irisPackDestroy = downcall(linker, lookup, "metality_iris_pack_destroy",
+                FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
+        this.irisPackConfigureColortex = downcall(linker, lookup, "metality_iris_pack_configure_colortex",
+                FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                        ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_BOOLEAN,
+                        ValueLayout.JAVA_BOOLEAN, ValueLayout.ADDRESS, ValueLayout.JAVA_BOOLEAN, ValueLayout.JAVA_BOOLEAN));
+        this.irisPackUploadCustomTexture = downcall(linker, lookup, "metality_iris_pack_upload_custom_texture",
+                FunctionDescriptor.of(ValueLayout.JAVA_BOOLEAN, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                        ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                        ValueLayout.ADDRESS, ValueLayout.JAVA_BOOLEAN, ValueLayout.JAVA_BOOLEAN));
+        this.irisPackRegisterPass = downcall(linker, lookup, "metality_iris_pack_register_pass",
+                FunctionDescriptor.of(ValueLayout.JAVA_BOOLEAN, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                        ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
+                        ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
+                        ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT,
+                        ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_BOOLEAN,
+                        ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+        this.irisPackUploadBlockIdGrid = downcall(linker, lookup, "metality_iris_pack_upload_block_id_grid",
+                FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                        ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
+        this.irisPackHasShadowShader = downcall(linker, lookup, "metality_iris_pack_has_shadow_shader",
+                FunctionDescriptor.of(ValueLayout.JAVA_BOOLEAN, ValueLayout.ADDRESS));
+        this.irisShadowBeginDraw = downcall(linker, lookup, "metality_iris_shadow_begin_draw",
+                FunctionDescriptor.of(ValueLayout.JAVA_BOOLEAN, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                        ValueLayout.JAVA_BOOLEAN, ValueLayout.JAVA_INT, ValueLayout.ADDRESS,
+                        ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG,
+                        ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG));
+        this.irisShadowSnapshotOpaque = downcall(linker, lookup, "metality_iris_shadow_snapshot_opaque",
+                FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS));
+        this.irisShadowEnd = downcall(linker, lookup, "metality_iris_shadow_end",
+                FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS));
+        this.irisFrameBegin = downcall(linker, lookup, "metality_iris_frame_begin",
+                FunctionDescriptor.of(ValueLayout.JAVA_BOOLEAN, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                        ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
+        this.irisGbufferBeginDraw = downcall(linker, lookup, "metality_iris_gbuffer_begin_draw",
+                FunctionDescriptor.of(ValueLayout.JAVA_BOOLEAN, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                        ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_BOOLEAN, ValueLayout.JAVA_INT,
+                        ValueLayout.JAVA_BOOLEAN, ValueLayout.JAVA_INT, ValueLayout.ADDRESS,
+                        ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG,
+                        ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG,
+                        ValueLayout.JAVA_LONG));
+        this.irisExecuteDeferred = downcall(linker, lookup, "metality_iris_execute_deferred",
+                FunctionDescriptor.of(ValueLayout.JAVA_BOOLEAN, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
+        this.irisExecuteCompositeAndFinal = downcall(linker, lookup, "metality_iris_execute_composite_and_final",
+                FunctionDescriptor.of(ValueLayout.JAVA_BOOLEAN, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                        ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG));
+        this.pollNativeFrameStats = downcall(linker, lookup, "metality_poll_native_frame_stats",
+                FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS));
+        this.packSetPassProfileEnabled = downcall(linker, lookup, "metality_pack_set_pass_profile_enabled",
+                FunctionDescriptor.ofVoid(ValueLayout.JAVA_BOOLEAN));
+        this.packResetPassProfile = downcall(linker, lookup, "metality_pack_reset_pass_profile",
+                FunctionDescriptor.ofVoid());
+        this.packDumpPassProfile = downcall(linker, lookup, "metality_pack_dump_pass_profile",
+                FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
     }
 
     private static MethodHandle downcall(Linker linker, SymbolLookup lookup, String symbol, FunctionDescriptor desc) {
@@ -1521,6 +1667,38 @@ public final class MetalityFFM {
         }
     }
 
+    public void cmdMultiDrawIndexedPacked(
+            MemorySegment ctx,
+            long indexBufHandle,
+            boolean indexIsU16,
+            MemorySegment drawParamsTriplets,
+            int drawCount,
+            int instanceCount,
+            int baseInstance
+    ) {
+        try {
+            cmdMultiDrawIndexedPacked.invokeExact(ctx, indexBufHandle, indexIsU16, drawParamsTriplets, drawCount, instanceCount, baseInstance);
+        } catch (Throwable t) {
+            throw new RuntimeException("Failed in metality_cmd_multi_draw_indexed_packed", t);
+        }
+    }
+
+    public void cmdMultiDrawIndexedArrays(
+            MemorySegment ctx,
+            long indexBufHandle,
+            boolean indexIsU16,
+            MemorySegment firstIndexByteOffsets,
+            MemorySegment indexCounts,
+            MemorySegment baseVertices,
+            int drawCount
+    ) {
+        try {
+            cmdMultiDrawIndexedArrays.invokeExact(ctx, indexBufHandle, indexIsU16, firstIndexByteOffsets, indexCounts, baseVertices, drawCount);
+        } catch (Throwable t) {
+            throw new RuntimeException("Failed in metality_cmd_multi_draw_indexed_arrays", t);
+        }
+    }
+
     public void cmdEndRenderPass(MemorySegment ctx) {
         try {
             cmdEndRenderPass.invokeExact(ctx);
@@ -1866,6 +2044,19 @@ public final class MetalityFFM {
         }
     }
 
+    public void packSetTranslucentLayer(
+            MemorySegment ctx,
+            MemorySegment packHandle,
+            long translucentColorHandle,
+            long translucentDepthHandle
+    ) {
+        try {
+            packSetTranslucentLayer.invokeExact(ctx, packHandle, translucentColorHandle, translucentDepthHandle);
+        } catch (Throwable t) {
+            throw new RuntimeException("Failed in metality_pack_set_translucent_layer", t);
+        }
+    }
+
     public void destroyShaderPack(MemorySegment packHandle) {
         try {
             packDestroy.invokeExact(packHandle);
@@ -1956,6 +2147,22 @@ public final class MetalityFFM {
         }
     }
 
+    public void rtSceneSetChunkHeightmap(MemorySegment scene, int chunkX, int chunkZ, MemorySegment packed256) {
+        try {
+            rtSceneSetChunkHeightmap.invokeExact(scene, chunkX, chunkZ, packed256);
+        } catch (Throwable t) {
+            throw new RuntimeException("Failed in metality_rt_scene_set_chunk_heightmap", t);
+        }
+    }
+
+    public void rtSceneRemoveChunkHeightmap(MemorySegment scene, int chunkX, int chunkZ) {
+        try {
+            rtSceneRemoveChunkHeightmap.invokeExact(scene, chunkX, chunkZ);
+        } catch (Throwable t) {
+            throw new RuntimeException("Failed in metality_rt_scene_remove_chunk_heightmap", t);
+        }
+    }
+
     public void rtSceneSetDynamicLights(MemorySegment scene, MemorySegment lightsData8f, int count) {
         try {
             rtSceneSetDynamicLights.invokeExact(scene, lightsData8f, count);
@@ -1977,6 +2184,14 @@ public final class MetalityFFM {
             rtSceneSetEntityShadows.invokeExact(scene, castersData8f, count);
         } catch (Throwable t) {
             throw new RuntimeException("Failed in metality_rt_scene_set_entity_shadows", t);
+        }
+    }
+
+    public void rtSceneSetEntityMeshDraws(MemorySegment scene, MemorySegment draws224b, int count) {
+        try {
+            rtSceneSetEntityMeshDraws.invokeExact(scene, draws224b, count);
+        } catch (Throwable t) {
+            throw new RuntimeException("Failed in metality_rt_scene_set_entity_mesh_draws", t);
         }
     }
 
@@ -2232,6 +2447,300 @@ public final class MetalityFFM {
         }
     }
 
+    // --- Phase 6: Native Metal Legacy Iris Multi-Pass Wrappers ---
+
+    public MemorySegment irisPackCreate(
+            MemorySegment ctx,
+            int width,
+            int height,
+            int shadowRes,
+            float shadowDist,
+            float shadowBias,
+            float sunPathRot
+    ) {
+        try {
+            return (MemorySegment) irisPackCreate.invokeExact(
+                    ctx, width, height, shadowRes, shadowDist, shadowBias, sunPathRot
+            );
+        } catch (Throwable t) {
+            throw new RuntimeException("Failed in metality_iris_pack_create", t);
+        }
+    }
+
+    public void irisPackDestroy(MemorySegment pack) {
+        if (pack == null || pack.equals(MemorySegment.NULL)) return;
+        try {
+            irisPackDestroy.invokeExact(pack);
+        } catch (Throwable t) {
+            throw new RuntimeException("Failed in metality_iris_pack_destroy", t);
+        }
+    }
+
+    public void irisPackConfigureColortex(
+            MemorySegment pack,
+            int index,
+            int format,
+            float scaleX,
+            float scaleY,
+            boolean isFixedSize,
+            boolean clearEnabled,
+            float[] clearRgba4,
+            boolean mipmapEnabled,
+            boolean needsFlip
+    ) {
+        try (Arena temp = Arena.ofConfined()) {
+            MemorySegment clrSeg = MemorySegment.NULL;
+            if (clearRgba4 != null && clearRgba4.length >= 4) {
+                clrSeg = temp.allocateFrom(ValueLayout.JAVA_FLOAT,
+                        clearRgba4[0], clearRgba4[1], clearRgba4[2], clearRgba4[3]);
+            }
+            irisPackConfigureColortex.invokeExact(
+                    pack, index, format, scaleX, scaleY, isFixedSize,
+                    clearEnabled, clrSeg, mipmapEnabled, needsFlip
+            );
+        } catch (Throwable t) {
+            throw new RuntimeException("Failed in metality_iris_pack_configure_colortex", t);
+        }
+    }
+
+    public boolean irisPackUploadCustomTexture(
+            MemorySegment ctx,
+            MemorySegment pack,
+            String name,
+            int width,
+            int height,
+            byte[] rgba8Pixels,
+            boolean repeatWrap,
+            boolean linearFilter
+    ) {
+        try (Arena temp = Arena.ofConfined()) {
+            MemorySegment nameUtf8 = temp.allocateFrom(name, StandardCharsets.UTF_8);
+            MemorySegment pixSeg = temp.allocateFrom(ValueLayout.JAVA_BYTE, rgba8Pixels);
+            return (boolean) irisPackUploadCustomTexture.invokeExact(
+                    ctx, pack, nameUtf8, width, height, pixSeg, repeatWrap, linearFilter
+            );
+        } catch (Throwable t) {
+            throw new RuntimeException("Failed in metality_iris_pack_upload_custom_texture", t);
+        }
+    }
+
+    public String irisPackRegisterPass(
+            MemorySegment ctx,
+            MemorySegment pack,
+            int stageKind,
+            String passName,
+            int gbufferSlot,
+            long vsLib,
+            long fsLib,
+            int[] renderTargets,
+            int[] blendModes,
+            int disabledBlendMask,
+            float viewportScale,
+            float alphaTestRef,
+            List<IrisSamplerBinding> samplers,
+            int flipTargetMask,
+            boolean solidHsr
+    ) {
+        try (Arena temp = Arena.ofConfined()) {
+            MemorySegment nameUtf8 = temp.allocateFrom(passName != null ? passName : "iris_pass", StandardCharsets.UTF_8);
+            int rtCount = renderTargets != null ? renderTargets.length : 0;
+            MemorySegment rtSeg = rtCount > 0 ? temp.allocateFrom(ValueLayout.JAVA_INT, renderTargets) : MemorySegment.NULL;
+            MemorySegment bmSeg = MemorySegment.NULL;
+            if (rtCount > 0) {
+                int[] bms = new int[rtCount];
+                for (int i = 0; i < rtCount; ++i) {
+                    bms[i] = (blendModes != null && i < blendModes.length) ? blendModes[i] : BLEND_OPAQUE;
+                }
+                bmSeg = temp.allocateFrom(ValueLayout.JAVA_INT, bms);
+            }
+            int sampCount = samplers != null ? samplers.size() : 0;
+            MemorySegment sampSeg = MemorySegment.NULL;
+            if (sampCount > 0) {
+                long stride = IRIS_SAMPLER_BINDING_LAYOUT.byteSize();
+                sampSeg = temp.allocate(stride * sampCount);
+                for (int i = 0; i < sampCount; ++i) {
+                    IrisSamplerBinding b = samplers.get(i);
+                    long base = i * stride;
+                    sampSeg.set(ValueLayout.JAVA_INT, base, b.slot());
+                    sampSeg.set(ValueLayout.JAVA_INT, base + 4L, b.kind());
+                    sampSeg.set(ValueLayout.JAVA_INT, base + 8L, b.index());
+                    sampSeg.set(ValueLayout.JAVA_INT, base + 12L, b.flags());
+                    MemorySegment cName = (b.customName() != null && !b.customName().isEmpty())
+                            ? temp.allocateFrom(b.customName(), StandardCharsets.UTF_8)
+                            : MemorySegment.NULL;
+                    sampSeg.set(ValueLayout.ADDRESS, base + 16L, cName);
+                }
+            }
+            int errCap = 1024;
+            MemorySegment errSeg = temp.allocate(errCap);
+            errSeg.set(ValueLayout.JAVA_BYTE, 0, (byte) 0);
+
+            boolean ok = (boolean) irisPackRegisterPass.invokeExact(
+                    ctx, pack, stageKind, nameUtf8, gbufferSlot, vsLib, fsLib,
+                    rtSeg, rtCount, bmSeg, disabledBlendMask, viewportScale, alphaTestRef,
+                    sampSeg, sampCount, flipTargetMask, solidHsr, errSeg, errCap
+            );
+            if (ok) {
+                return null;
+            }
+            String err = errSeg.getString(0, StandardCharsets.UTF_8);
+            return (err == null || err.isBlank()) ? "Native iris pass registration failed" : err;
+        } catch (Throwable t) {
+            throw new RuntimeException("Failed in metality_iris_pack_register_pass", t);
+        }
+    }
+
+    public boolean irisPackHasShadowShader(MemorySegment pack) {
+        if (pack == null || pack.equals(MemorySegment.NULL)) return false;
+        try {
+            return (boolean) irisPackHasShadowShader.invokeExact(pack);
+        } catch (Throwable t) {
+            throw new RuntimeException("Failed in metality_iris_pack_has_shadow_shader", t);
+        }
+    }
+
+    public boolean irisShadowBeginDraw(
+            MemorySegment ctx,
+            MemorySegment pack,
+            boolean solidHsr,
+            int cullMode,
+            MemorySegment drawUniforms496,
+            long vb0Buf,
+            long vb0Off,
+            long vb1Buf,
+            long vb1Off,
+            long gtexture,
+            long gtexSamp,
+            long lightmap,
+            long lmSamp
+    ) {
+        try {
+            return (boolean) irisShadowBeginDraw.invokeExact(
+                    ctx, pack, solidHsr, cullMode, drawUniforms496,
+                    vb0Buf, vb0Off, vb1Buf, vb1Off,
+                    gtexture, gtexSamp, lightmap, lmSamp
+            );
+        } catch (Throwable t) {
+            throw new RuntimeException("Failed in metality_iris_shadow_begin_draw", t);
+        }
+    }
+
+    public void irisShadowSnapshotOpaque(MemorySegment ctx, MemorySegment pack) {
+        try {
+            irisShadowSnapshotOpaque.invokeExact(ctx, pack);
+        } catch (Throwable t) {
+            throw new RuntimeException("Failed in metality_iris_shadow_snapshot_opaque", t);
+        }
+    }
+
+    public void irisShadowEnd(MemorySegment ctx, MemorySegment pack) {
+        try {
+            irisShadowEnd.invokeExact(ctx, pack);
+        } catch (Throwable t) {
+            throw new RuntimeException("Failed in metality_iris_shadow_end", t);
+        }
+    }
+
+    public void irisPackUploadBlockIdGrid(
+            MemorySegment ctx,
+            MemorySegment pack,
+            int originX,
+            int originY,
+            int originZ,
+            MemorySegment ids128x64x128
+    ) {
+        try {
+            irisPackUploadBlockIdGrid.invokeExact(ctx, pack, originX, originY, originZ, ids128x64x128);
+        } catch (Throwable t) {
+            throw new RuntimeException("Failed in metality_iris_pack_upload_block_id_grid", t);
+        }
+    }
+
+    public void irisPackUploadBlockIdGrid(
+            MemorySegment ctx,
+            MemorySegment pack,
+            int originX,
+            int originY,
+            int originZ,
+            short[] ids128x64x128
+    ) {
+        try (Arena temp = Arena.ofConfined()) {
+            MemorySegment seg = temp.allocateFrom(ValueLayout.JAVA_SHORT, ids128x64x128);
+            irisPackUploadBlockIdGrid.invokeExact(ctx, pack, originX, originY, originZ, seg);
+        } catch (Throwable t) {
+            throw new RuntimeException("Failed in metality_iris_pack_upload_block_id_grid", t);
+        }
+    }
+
+    public boolean irisFrameBegin(
+            MemorySegment ctx,
+            MemorySegment pack,
+            MemorySegment optRtScene,
+            int screenW,
+            int screenH,
+            MemorySegment frameUniforms2192
+    ) {
+        try {
+            MemorySegment rt = optRtScene != null ? optRtScene : MemorySegment.NULL;
+            return (boolean) irisFrameBegin.invokeExact(ctx, pack, rt, screenW, screenH, frameUniforms2192);
+        } catch (Throwable t) {
+            throw new RuntimeException("Failed in metality_iris_frame_begin", t);
+        }
+    }
+
+    public boolean irisGbufferBeginDraw(
+            MemorySegment ctx,
+            MemorySegment pack,
+            int gbufferSlot,
+            int depthCompare,
+            boolean depthWrite,
+            int cullMode,
+            boolean solidHsr,
+            int drawBlendMode,
+            MemorySegment drawUniforms512,
+            long vb0Buf,
+            long vb0Off,
+            long vb1Buf,
+            long vb1Off,
+            long gtexture,
+            long gtexSamp,
+            long lightmap,
+            long lmSamp,
+            long overlayTex
+    ) {
+        try {
+            return (boolean) irisGbufferBeginDraw.invokeExact(
+                    ctx, pack, gbufferSlot, depthCompare, depthWrite, cullMode,
+                    solidHsr, drawBlendMode, drawUniforms512,
+                    vb0Buf, vb0Off, vb1Buf, vb1Off,
+                    gtexture, gtexSamp, lightmap, lmSamp, overlayTex
+            );
+        } catch (Throwable t) {
+            throw new RuntimeException("Failed in metality_iris_gbuffer_begin_draw", t);
+        }
+    }
+
+    public boolean irisExecuteDeferred(MemorySegment ctx, MemorySegment pack) {
+        try {
+            return (boolean) irisExecuteDeferred.invokeExact(ctx, pack);
+        } catch (Throwable t) {
+            throw new RuntimeException("Failed in metality_iris_execute_deferred", t);
+        }
+    }
+
+    public boolean irisExecuteCompositeAndFinal(
+            MemorySegment ctx,
+            MemorySegment pack,
+            long inoutMainColor,
+            long optMainDepth
+    ) {
+        try {
+            return (boolean) irisExecuteCompositeAndFinal.invokeExact(ctx, pack, inoutMainColor, optMainDepth);
+        } catch (Throwable t) {
+            throw new RuntimeException("Failed in metality_iris_execute_composite_and_final", t);
+        }
+    }
+
     public void destroyContext(MemorySegment ctx) {
         try {
             contextDestroy.invokeExact(ctx);
@@ -2239,6 +2748,47 @@ public final class MetalityFFM {
             throw new RuntimeException("Failed to destroy Metal context", t);
         } finally {
             libraryArena.close();
+        }
+    }
+
+    public void pollNativeFrameStats(MemorySegment ctx, long[] out7) {
+        try {
+            MemorySegment seg = FRAME_STATS_SCRATCH.get();
+            pollNativeFrameStats.invokeExact(ctx, seg);
+            out7[0] = seg.get(ValueLayout.JAVA_LONG, 0L);
+            out7[1] = seg.get(ValueLayout.JAVA_LONG, 8L);
+            out7[2] = seg.get(ValueLayout.JAVA_LONG, 16L);
+            out7[3] = seg.get(ValueLayout.JAVA_LONG, 24L);
+            out7[4] = seg.get(ValueLayout.JAVA_LONG, 32L);
+            out7[5] = seg.get(ValueLayout.JAVA_LONG, 40L);
+            out7[6] = seg.get(ValueLayout.JAVA_INT, 48L);
+        } catch (Throwable t) {
+            throw new RuntimeException("Failed in metality_poll_native_frame_stats", t);
+        }
+    }
+
+    public void packSetPassProfileEnabled(boolean enabled) {
+        try {
+            packSetPassProfileEnabled.invokeExact(enabled);
+        } catch (Throwable t) {
+            throw new RuntimeException("Failed in metality_pack_set_pass_profile_enabled", t);
+        }
+    }
+
+    public void packResetPassProfile() {
+        try {
+            packResetPassProfile.invokeExact();
+        } catch (Throwable t) {
+            throw new RuntimeException("Failed in metality_pack_reset_pass_profile", t);
+        }
+    }
+
+    public void packDumpPassProfile(String label) {
+        try (Arena temp = Arena.ofConfined()) {
+            MemorySegment str = temp.allocateFrom(label != null ? label : "PackPasses", StandardCharsets.UTF_8);
+            packDumpPassProfile.invokeExact(str);
+        } catch (Throwable t) {
+            throw new RuntimeException("Failed in metality_pack_dump_pass_profile", t);
         }
     }
 }

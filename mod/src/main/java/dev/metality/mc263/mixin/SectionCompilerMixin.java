@@ -2,6 +2,7 @@ package dev.metality.mc263.mixin;
 
 import com.mojang.blaze3d.vertex.VertexSorting;
 import dev.metality.backend.MetalGpuDevice;
+import dev.metality.mc263.shader.Mc263ShaderRuntime;
 import dev.metality.mc263.world.Mc263ChunkAdapter;
 import net.minecraft.client.renderer.SectionBufferBuilderPack;
 import net.minecraft.client.renderer.chunk.RenderSectionRegion;
@@ -26,6 +27,9 @@ public abstract class SectionCompilerMixin {
             SectionBufferBuilderPack buffers,
             CallbackInfoReturnable<SectionCompiler.Results> cir
     ) {
+        if (!Mc263ShaderRuntime.isNativeWorldSceneNeeded()) {
+            return;
+        }
         MetalGpuDevice device = MetalGpuDevice.getInstance();
         if (device != null) {
             Mc263ChunkAdapter.onCompileSection(device, sectionPos, region);

@@ -13,6 +13,8 @@ import dev.metality.backend.MetalCommandEncoder;
 import dev.metality.backend.MetalGpuDevice;
 import dev.metality.backend.MetalGpuTexture;
 import dev.metality.backend.MetalRenderPass;
+import dev.metality.mc263.bench.MetalityFrameProfiler;
+import dev.metality.mc263.shader.Mc263IrisBridge;
 import dev.metality.nativebridge.MetalityFFM;
 import java.nio.ByteBuffer;
 import java.util.Optional;
@@ -28,7 +30,22 @@ public final class MetalCommandEncoderBackend implements CommandEncoderBackend {
     private final MetalGpuDevice metalDevice;
     private final MetalCommandEncoder nativeEncoder;
     private final MetalTransientMemory transientMemory;
+    private final MetalGpuTexture[][] scratchColorTexArrays = {
+            new MetalGpuTexture[0], new MetalGpuTexture[1], new MetalGpuTexture[2],
+            new MetalGpuTexture[3], new MetalGpuTexture[4]
+    };
+    private final int[][] scratchColorFormatArrays = {
+            new int[0], new int[1], new int[2], new int[3], new int[4]
+    };
+    private final float[][][] scratchClearRgbaArrays = {
+            new float[0][], new float[1][], new float[2][], new float[3][], new float[4][]
+    };
+    private final float[][] scratchClearRgbaSlots = new float[4][4];
+    private final boolean[][] scratchStoreColorArrays = {
+            new boolean[0], new boolean[1], new boolean[2], new boolean[3], new boolean[4]
+    };
     private MetalRenderPassBackend activePass;
+    private int lastSubmittedDrawCount = 0;
     private long lastSubmittedFrameId = 0L;
 
     public MetalCommandEncoderBackend(MetalDeviceBackend deviceBackend) {
@@ -40,6 +57,9 @@ public final class MetalCommandEncoderBackend implements CommandEncoderBackend {
 
     @Override
     public void submit() {
+        if (MetalityFrameProfiler.ENABLED) {
+            MetalityFrameProfiler.recordRpSubmit();
+        }
         submitRenderPass();
         boolean shouldPresent = deviceBackend.isSurfaceBlitEncoded() && !deviceBackend.isSurfacePresented();
         if (metalDevice.isFrameOpen() || shouldPresent) {
@@ -68,18 +88,24 @@ public final class MetalCommandEncoderBackend implements CommandEncoderBackend {
     @Override
     public RenderPassBackend createRenderPass(RenderPassDescriptor descriptor) {
         submitRenderPass();
+        if (MetalityFrameProfiler.ENABLED) {
+            MetalityFrameProfiler.recordRpPassCreate();
+        }
 
         var colorAtts = descriptor.colorAttachments();
         int rawCount = colorAtts != null ? Math.min(4, colorAtts.size()) : 0;
-        MetalGpuTexture[] colorTexs = new MetalGpuTexture[rawCount];
-        int[] colorFormats = new int[rawCount];
-        float[][] clearRgbas = new float[rawCount][];
-        boolean[] storeColors = new boolean[rawCount];
+        MetalGpuTexture[] colorTexs = scratchColorTexArrays[rawCount];
+        int[] colorFormats = scratchColorFormatArrays[rawCount];
+        float[][] clearRgbas = scratchClearRgbaArrays[rawCount];
+        boolean[] storeColors = scratchStoreColorArrays[rawCount];
         int width = 1;
         int height = 1;
 
         for (int i = 0; i < rawCount; ++i) {
             var att = colorAtts.get(i);
+            colorTexs[i] = null;
+            colorFormats[i] = 0;
+            clearRgbas[i] = null;
             storeColors[i] = true;
             if (att != null && att.textureView() instanceof MetalPearlTextureView view) {
                 MetalGpuTexture tex = view.resolvedNativeTexture();
@@ -90,7 +116,12 @@ public final class MetalCommandEncoderBackend implements CommandEncoderBackend {
                 Optional<Vector4fc> clearOpt = att.clearValue();
                 if (clearOpt != null && clearOpt.isPresent()) {
                     Vector4fc v = clearOpt.get();
-                    clearRgbas[i] = new float[]{v.x(), v.y(), v.z(), v.w()};
+                    float[] slot = scratchClearRgbaSlots[i];
+                    slot[0] = v.x();
+                    slot[1] = v.y();
+                    slot[2] = v.z();
+                    slot[3] = v.w();
+                    clearRgbas[i] = slot;
                 }
             }
         }
@@ -117,32 +148,58 @@ public final class MetalCommandEncoderBackend implements CommandEncoderBackend {
             height = Math.max(height, descriptor.renderArea().height());
         }
 
-        MetalRenderPass pass = rawCount <= 1
-                ? nativeEncoder.beginRenderPass(
-                        rawCount == 1 ? colorTexs[0] : null,
-                        depthTex,
-                        rawCount == 1 ? clearRgbas[0] : null,
-                        clearDepth,
-                        true,
-                        true
-                )
-                : nativeEncoder.beginMrtRenderPass(colorTexs, depthTex, clearRgbas, clearDepth, storeColors, true);
-        activePass = new MetalRenderPassBackend(deviceBackend, pass, colorFormats, depthFormat, width, height);
+        boolean irisIntercept = Mc263IrisBridge.isMainPassInterceptActive()
+                && rawCount >= 1
+                && Mc263IrisBridge.isMainWorldRenderTarget(colorTexs[0]);
+
+        if (dev.metality.mc263.shader.Mc263EntityShadowRecorder.isShadowCaptureOnly()) {
+            return new MetalRenderPassBackend(
+                    deviceBackend, null, colorFormats, depthFormat, width, height, false, true
+            );
+        }
+
+        MetalRenderPass pass;
+        if (irisIntercept) {
+            pass = nativeEncoder.wrapExternalRenderPass();
+        } else {
+            pass = rawCount <= 1
+                    ? nativeEncoder.beginRenderPass(
+                            rawCount == 1 ? colorTexs[0] : null,
+                            depthTex,
+                            rawCount == 1 ? clearRgbas[0] : null,
+                            clearDepth,
+                            true,
+                            true
+                    )
+                    : nativeEncoder.beginMrtRenderPass(colorTexs, depthTex, clearRgbas, clearDepth, storeColors, true);
+        }
+        activePass = new MetalRenderPassBackend(deviceBackend, pass, colorFormats, depthFormat, width, height, irisIntercept);
         return activePass;
     }
 
     @Override
     public void submitRenderPass() {
         if (activePass != null) {
+            lastSubmittedDrawCount = activePass.drawCallCount();
+            if (MetalityFrameProfiler.ENABLED) {
+                MetalityFrameProfiler.recordRpDrawCalls(lastSubmittedDrawCount);
+            }
             activePass.finish();
             activePass = null;
         }
+    }
+
+    int lastSubmittedDrawCount() {
+        return lastSubmittedDrawCount;
     }
 
     @Override
     public void clearColorTexture(GpuTexture colorTexture, Vector4fc clearColor) {
         submitRenderPass();
         if (colorTexture instanceof MetalPearlTexture tex) {
+            if (Mc263IrisBridge.isMainPassInterceptActive() && Mc263IrisBridge.isMainWorldRenderTarget(tex.nativeTexture())) {
+                return;
+            }
             nativeEncoder.clearColorAndDepth(
                     tex.nativeTexture(), clearColor.x(), clearColor.y(), clearColor.z(), clearColor.w(), null, 1.0
             );
@@ -154,6 +211,9 @@ public final class MetalCommandEncoderBackend implements CommandEncoderBackend {
         submitRenderPass();
         MetalGpuTexture ct = colorTexture instanceof MetalPearlTexture pt ? pt.nativeTexture() : null;
         MetalGpuTexture dt = depthTexture instanceof MetalPearlTexture dtTex ? dtTex.nativeTexture() : null;
+        if (Mc263IrisBridge.isMainPassInterceptActive() && Mc263IrisBridge.isMainWorldRenderTarget(ct)) {
+            return;
+        }
         nativeEncoder.clearColorAndDepth(
                 ct, clearColor.x(), clearColor.y(), clearColor.z(), clearColor.w(), dt, clearDepth
         );
@@ -167,6 +227,9 @@ public final class MetalCommandEncoderBackend implements CommandEncoderBackend {
         submitRenderPass();
         MetalGpuTexture ct = colorTexture instanceof MetalPearlTexture pt ? pt.nativeTexture() : null;
         MetalGpuTexture dt = depthTexture instanceof MetalPearlTexture dtTex ? dtTex.nativeTexture() : null;
+        if (Mc263IrisBridge.isMainPassInterceptActive() && Mc263IrisBridge.isMainWorldRenderTarget(ct)) {
+            return;
+        }
         nativeEncoder.clearColorAndDepthRegion(
                 ct, clearColor.x(), clearColor.y(), clearColor.z(), clearColor.w(),
                 dt, clearDepth, mipLevel, regionX, regionY, regionWidth, regionHeight
@@ -177,6 +240,10 @@ public final class MetalCommandEncoderBackend implements CommandEncoderBackend {
     public void clearDepthTexture(GpuTexture depthTexture, double clearDepth) {
         submitRenderPass();
         if (depthTexture instanceof MetalPearlTexture dtTex) {
+            if (Mc263IrisBridge.isMainPassInterceptActive()
+                    && Mc263IrisBridge.isMainWorldDepthTarget(dtTex.nativeTexture())) {
+                return;
+            }
             nativeEncoder.clearColorAndDepth(null, 0f, 0f, 0f, 1f, dtTex.nativeTexture(), clearDepth);
         }
     }
@@ -191,10 +258,10 @@ public final class MetalCommandEncoderBackend implements CommandEncoderBackend {
         if (len <= 0) {
             return;
         }
-        ByteBuffer sliceData = data.duplicate();
-        sliceData.limit(sliceData.position() + len);
-        GpuBufferSlice staging = transientMemory.uploadStaging(
-                java.util.List.of(sliceData), 16L, GpuBuffer.USAGE_COPY_SRC, 0L, 0L);
+        if (MetalityFrameProfiler.ENABLED) {
+            MetalityFrameProfiler.recordRpWriteBuffer(len);
+        }
+        GpuBufferSlice staging = transientMemory.uploadStagingSingle(data, len, 16L);
         if (staging.buffer() instanceof MetalPearlBuffer stagingBuf) {
             nativeEncoder.copyBuffer(
                     stagingBuf.nativeBuffer(), staging.offset(), buf.nativeBuffer(), destination.offset(), len);
@@ -217,6 +284,9 @@ public final class MetalCommandEncoderBackend implements CommandEncoderBackend {
     @Override
     public void writeToTexture(GpuTexture destination, ByteBuffer source, int mipLevel, int depthOrLayer, int destX, int destY, int width, int height) {
         submitRenderPass();
+        if (MetalityFrameProfiler.ENABLED) {
+            MetalityFrameProfiler.recordRpTexUpload();
+        }
         if (destination instanceof MetalPearlTexture tex && source != null && width > 0 && height > 0) {
             int bytesPerPixel = Math.max(1, destination.getFormat().blockSize());
             int bpr = width * bytesPerPixel;
@@ -231,6 +301,9 @@ public final class MetalCommandEncoderBackend implements CommandEncoderBackend {
             int mipLevel, int arrayLayer
     ) {
         submitRenderPass();
+        if (MetalityFrameProfiler.ENABLED) {
+            MetalityFrameProfiler.recordRpTexUpload();
+        }
         if (source == null || !(source.buffer() instanceof MetalPearlBuffer srcBuf)
                 || !(destination instanceof MetalPearlTexture dstTex) || copyWidth <= 0 || copyHeight <= 0) {
             return;
@@ -269,6 +342,9 @@ public final class MetalCommandEncoderBackend implements CommandEncoderBackend {
     @Override
     public void copyTextureToTexture(GpuTexture source, GpuTexture destination, int mipLevel, int destX, int destY, int sourceX, int sourceY, int width, int height) {
         submitRenderPass();
+        if (MetalityFrameProfiler.ENABLED) {
+            MetalityFrameProfiler.recordRpTexCopy();
+        }
         if (source instanceof MetalPearlTexture srcTex && destination instanceof MetalPearlTexture dstTex
                 && width > 0 && height > 0) {
             nativeEncoder.copyTextureRegion(

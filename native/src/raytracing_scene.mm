@@ -2,6 +2,7 @@
 #import <dispatch/dispatch.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstring>
@@ -53,7 +54,7 @@ constexpr size_t kVoxelGridBufferBytes =
     kVoxelGridVolume + kWaterMacroBytes + kGlassMacroBytes +
     kTopHeightmapBytes + kSeaWaterMaskBytes + kTopWaterHeightmapBytes;
 static_assert(kVoxelGridBufferBytes == 34865152u, "kVoxelGridBufferBytes must match 34,865,152-byte Slang contract");
-constexpr uint32_t kMaxEmissiveLights = 1024u;
+constexpr uint32_t kMaxEmissiveLights = 2048u;
 constexpr uint32_t kMaxWaterRipples = 64u;
 constexpr uint32_t kMaxEntityShadowCasters = 256u;
 constexpr uint32_t kRtRingSlots = 4u;
@@ -106,6 +107,21 @@ struct SectionKeyHash {
     size_t operator()(const SectionKey& k) const noexcept {
         uint64_t h = static_cast<uint64_t>(static_cast<uint32_t>(k.x)) * 0x9E3779B185EBCA87ULL;
         h ^= static_cast<uint64_t>(static_cast<uint32_t>(k.y)) * 0xC2B2AE3D27D4EB4FULL;
+        h ^= static_cast<uint64_t>(static_cast<uint32_t>(k.z)) * 0x165667B19E3779F9ULL;
+        return static_cast<size_t>(h ^ (h >> 33));
+    }
+};
+
+struct ChunkKey2D {
+    int32_t x, z;
+    bool operator==(const ChunkKey2D& o) const noexcept {
+        return x == o.x && z == o.z;
+    }
+};
+
+struct ChunkKey2DHash {
+    size_t operator()(const ChunkKey2D& k) const noexcept {
+        uint64_t h = static_cast<uint64_t>(static_cast<uint32_t>(k.x)) * 0x9E3779B185EBCA87ULL;
         h ^= static_cast<uint64_t>(static_cast<uint32_t>(k.z)) * 0x165667B19E3779F9ULL;
         return static_cast<size_t>(h ^ (h >> 33));
     }
@@ -539,6 +555,88 @@ vertex float4 vs_dusk_shadow_entity(
         dot(u.rows[3], p)
     );
 }
+
+struct IrisShadowPush {
+    float4x4 shadow_view_proj;
+    float4 sec_rel_origin;
+    float shadow_bias;
+    float pad0;
+    float pad1;
+    float pad2;
+};
+
+vertex float4 vs_iris_shadow_chunk(
+    uint vid [[vertex_id]],
+    device const packed_float3* verts [[buffer(0)]],
+    constant IrisShadowPush& u [[buffer(1)]]
+) {
+    float4 p = float4(float3(verts[vid]) + u.sec_rel_origin.xyz, 1.0f);
+    float4 clip = u.shadow_view_proj * p;
+    float dist = length(clip.xy);
+    float distort = dist * u.shadow_bias + (1.0f - u.shadow_bias);
+    clip.xy /= max(distort, 1e-4f);
+    clip.z *= 0.2f;
+    clip.z = clip.z * 0.5f + clip.w * 0.5f;
+    return clip;
+}
+
+struct EntityShadowDrawPush {
+    float4x4 model_view;
+    float4x4 inv_view_rot;
+    float4x4 tex_mat;
+    float4 ent_rows[4];
+    float4 model_offset_alpha;
+    uint4 layout_u; // x=stride, y=pos_offset, z=uv_offset (0xFFFFFFFFu = none), w=vb_avail_bytes
+};
+
+struct EntityShadowVarying {
+    float4 position [[position]];
+    float2 uv;
+};
+
+vertex EntityShadowVarying vs_entity_shadow(
+    uint vid [[vertex_id]],
+    device const uchar* vb_raw [[buffer(0)]],
+    constant EntityShadowDrawPush& u [[buffer(1)]]
+) {
+    EntityShadowVarying out;
+    out.uv = float2(0.0f, 0.0f);
+    ulong end_byte = ulong(vid + 1u) * ulong(u.layout_u.x);
+    if (u.layout_u.x < 12u || end_byte > ulong(u.layout_u.w)) {
+        out.position = float4(2.0f, 2.0f, 2.0f, 1.0f);
+        return out;
+    }
+    size_t v_base = size_t(vid) * size_t(u.layout_u.x);
+    packed_float3 raw_pos = *reinterpret_cast<device const packed_float3*>(vb_raw + v_base + u.layout_u.y);
+    float3 pos = float3(raw_pos) + u.model_offset_alpha.xyz;
+    float4 v_pos = u.model_view * float4(pos, 1.0f);
+    float3 rel_pos = (u.inv_view_rot * float4(v_pos.xyz, 0.0f)).xyz;
+    float4 p = float4(rel_pos, 1.0f);
+    out.position = float4(
+        dot(u.ent_rows[0], p),
+        dot(u.ent_rows[1], p),
+        dot(u.ent_rows[2], p),
+        1.0f
+    );
+    if (u.layout_u.z != 0xFFFFFFFFu && (u.layout_u.z + 8u) <= u.layout_u.x) {
+        packed_float2 raw_uv = *reinterpret_cast<device const packed_float2*>(vb_raw + v_base + u.layout_u.z);
+        float4 t_uv = u.tex_mat * float4(float2(raw_uv), 0.0f, 1.0f);
+        out.uv = t_uv.xy;
+    }
+    return out;
+}
+
+fragment void fs_entity_shadow_cutout(
+    EntityShadowVarying in [[stage_in]],
+    constant EntityShadowDrawPush& u [[buffer(0)]],
+    texture2d<float> tex0 [[texture(0)]],
+    sampler samp0 [[sampler(0)]]
+) {
+    float a = tex0.sample(samp0, in.uv).a;
+    if (a < u.model_offset_alpha.w) {
+        discard_fragment();
+    }
+}
 )";
 
 struct alignas(16) DuskShadowUniforms {
@@ -547,8 +645,20 @@ struct alignas(16) DuskShadowUniforms {
     RtVec4 cascade_params;  // sMats[8]: x=c0_half_m, y=c1_half_m, z=inv_res, w=cascade_count
     RtVec4 c2_rows[4];      // sMats[9..12]
     RtVec4 cascade_params2; // sMats[13]: x=c2_half_m, y=c0_z_half_m, z=c1_z_half_m, w=c2_z_half_m
+    RtVec4 ent_rows[4];     // sMats[14..17]: dedicated 1536x1536 real-model entity shadow ortho
+    RtVec4 ent_params;      // sMats[18]: x=ent_half_m, y=ent_z_half_m, z=1/res, w=ent_valid (1 or 0)
 };
-static_assert(sizeof(DuskShadowUniforms) == 224, "DuskShadowUniforms must stay 14 float4s (224 bytes)");
+static_assert(sizeof(DuskShadowUniforms) == 304, "DuskShadowUniforms must stay 19 float4s (304 bytes)");
+
+struct alignas(16) EntityShadowDrawPushCpu {
+    float model_view[16];
+    float inv_view_rot[16];
+    float tex_mat[16];
+    RtVec4 ent_rows[4];
+    RtVec4 model_offset_alpha;
+    uint32_t layout_u[4];
+};
+static_assert(sizeof(EntityShadowDrawPushCpu) == 288, "EntityShadowDrawPushCpu must stay 288 bytes");
 
 struct alignas(16) DuskCascadeMatPush {
     RtVec4 rows[4];
@@ -593,6 +703,7 @@ struct MetalityRayTracingSceneImpl {
     uint32_t max_sections = 4096;
 
     std::unordered_map<SectionKey, SectionRtEntry, SectionKeyHash> sections;
+    std::unordered_map<ChunkKey2D, std::array<uint16_t, 256>, ChunkKey2DHash> chunk_heightmaps;
     mutable std::mutex sections_mutex;
     std::mutex blas_build_mutex;
 
@@ -631,6 +742,7 @@ struct MetalityRayTracingSceneImpl {
     std::vector<DynamicLightEntry> dynamic_lights;
     std::vector<WaterRippleEntry> water_ripples;
     std::vector<EntityShadowEntry> entity_shadows;
+    std::vector<MetalityEntityMeshDraw> entity_mesh_draws;
     uint32_t active_instance_count = 0;
 
     // Semantic Voxel Grid (512x128x512), Direct Emissive NEE Light Buffer, Water Ripples & Entity Shadow Casters
@@ -654,17 +766,43 @@ struct MetalityRayTracingSceneImpl {
     int32_t voxel_cam_iy = 0x3FFFFFFF;
     int32_t voxel_cam_iz = 0x3FFFFFFF;
     bool voxel_origin_init = false;
+    bool immediate_section_dirty = true;
     bool near_section_dirty = true;
     uint32_t voxel_flags = 0u;
     uint64_t last_voxel_rebuild_frame = 0;
     uint64_t sections_generation = 1;
+    uint64_t c0_sections_generation = 1;
+    uint64_t c1_sections_generation = 1;
     uint64_t last_voxel_gen = 0;
+    uint64_t hmap_generation = 0;
+    uint64_t last_voxel_hmap_gen = 0;
+    struct ShadowSectionEntry {
+        int32_t sec_x = 0;
+        int32_t sec_y = 0;
+        int32_t sec_z = 0;
+        uint32_t quad_count = 0;
+        __unsafe_unretained id<MTLBuffer> vertex_buffer = nil;
+    };
+    std::vector<ShadowSectionEntry> shadow_section_list;
+    uint64_t shadow_section_list_gen = 0;
     uint32_t active_emissive_light_count = 0;
     std::vector<uint16_t> leaf_top_scratch;
     std::vector<uint32_t> top_water_cells_scratch;
     std::vector<uint32_t> bottom_water_cells_scratch;
     std::vector<CachedEmissiveWorldCluster> cached_emissive_clusters;
+    struct ScoredLight {
+        float dx, dy, dz, power;
+        float r, g, b, radius;
+        float score;
+    };
+    std::vector<ScoredLight> scored_lights_scratch;
+    struct ScoredEntity {
+        float d2;
+        uint32_t idx;
+    };
+    std::vector<ScoredEntity> nearest_entity_scratch;
     uint64_t emissive_cache_gen = 0;
+    uint64_t last_reprioritize_frame = 0;
     int32_t cached_max_near_wy = INT32_MIN;
     int32_t max_near_wy_cam_ix = 0x3FFFFFFF;
     int32_t max_near_wy_cam_iz = 0x3FFFFFFF;
@@ -672,6 +810,7 @@ struct MetalityRayTracingSceneImpl {
 
     // Non-RT Dusk GPU-Rasterized 3-Cascade Orthographic Shadow Map state (Depth16Unorm + in-place staggered C1/C2 clear)
     id<MTLRenderPipelineState> dusk_shadow_chunk_pso = nil;
+    id<MTLRenderPipelineState> iris_shadow_chunk_pso = nil;
     id<MTLRenderPipelineState> dusk_shadow_entity_pso = nil;
     id<MTLRenderPipelineState> dusk_shadow_clear_pso = nil;
     id<MTLDepthStencilState> dusk_shadow_dss = nil;
@@ -679,6 +818,21 @@ struct MetalityRayTracingSceneImpl {
     id<MTLTexture> dusk_shadow_atlas_tex = nil;
     id<MTLTexture> dusk_shadow_fallback_tex = nil;
     uint32_t dusk_shadow_res = 0;
+    bool shadow_anchor_valid = false;
+    double shadow_anchor[3] = {0.0, 0.0, 0.0};
+    double c0_cache_anchor[3] = {0.0, 0.0, 0.0};
+    double c1_cache_anchor[3] = {0.0, 0.0, 0.0};
+    double c2_cache_anchor[3] = {0.0, 0.0, 0.0};
+    bool c0_cache_valid = false;
+    int32_t c0_cache_dim = 0;
+    uint64_t c0_cache_frame = 0;
+    uint64_t c0_cache_sections_gen = 0;
+    float c0_cache_cam[3] = {0.0f, 0.0f, 0.0f};
+    float c0_cache_light_dir[3] = {0.0f, 0.0f, 0.0f};
+    float c0_cache_r[3] = {1.0f, 0.0f, 0.0f};
+    float c0_cache_u[3] = {0.0f, 1.0f, 0.0f};
+    double c0_cache_snap_u = 0.0;
+    double c0_cache_snap_v = 0.0;
     bool c1_cache_valid = false;
     uint64_t c1_cache_frame = 0;
     uint64_t c1_cache_sections_gen = 0;
@@ -686,8 +840,8 @@ struct MetalityRayTracingSceneImpl {
     float c1_cache_light_dir[3] = {0.0f, 0.0f, 0.0f};
     float c1_cache_r[3] = {1.0f, 0.0f, 0.0f};
     float c1_cache_u[3] = {0.0f, 1.0f, 0.0f};
-    float c1_cache_snap_u = 0.0f;
-    float c1_cache_snap_v = 0.0f;
+    double c1_cache_snap_u = 0.0;
+    double c1_cache_snap_v = 0.0;
     bool c2_cache_valid = false;
     uint64_t c2_cache_frame = 0;
     uint64_t c2_cache_sections_gen = 0;
@@ -695,10 +849,19 @@ struct MetalityRayTracingSceneImpl {
     float c2_cache_light_dir[3] = {0.0f, 0.0f, 0.0f};
     float c2_cache_r[3] = {1.0f, 0.0f, 0.0f};
     float c2_cache_u[3] = {0.0f, 1.0f, 0.0f};
-    float c2_cache_snap_u = 0.0f;
-    float c2_cache_snap_v = 0.0f;
+    double c2_cache_snap_u = 0.0;
+    double c2_cache_snap_v = 0.0;
     id<MTLBuffer> shadow_uniform_ring[kRtRingSlots] = {nil, nil, nil, nil};
     id<MTLBuffer> shadow_uniform_buf = nil;
+    uint32_t shadow_uniform_slot = 0;
+
+    // Shared real-model Entity Shadow Map (1536x1536 Depth32Float, used by both Dusk & Zenith)
+    id<MTLRenderPipelineState> entity_shadow_opaque_pso = nil;
+    id<MTLRenderPipelineState> entity_shadow_cutout_pso = nil;
+    id<MTLSamplerState> entity_shadow_sampler = nil;
+    id<MTLTexture> entity_shadow_tex = nil;
+    id<MTLTexture> entity_shadow_white_tex = nil;
+    uint32_t entity_shadow_res = 0;
 
     // Compute PSOs
     id<MTLComputePipelineState> hw_gi_pso = nil;
@@ -777,7 +940,7 @@ MetalityRtSceneHandle metality_rt_scene_create(
         }
         scene->shadow_uniform_buf = scene->shadow_uniform_ring[0];
 
-        // Compile depth-only GPU-rasterized shadow map pipelines for Non-RT packs (Meteor Dusk, Depth16Unorm for 50% bandwidth)
+        // Compile depth-only GPU-rasterized shadow map pipelines for Non-RT packs (Meteor Dusk, Depth32Float precision)
         {
             NSError* sh_err = nil;
             id<MTLLibrary> sh_lib = [ctx->device newLibraryWithSource:[NSString stringWithUTF8String:kDuskShadowRasterMsl]
@@ -789,10 +952,18 @@ MetalityRtSceneHandle metality_rt_scene_create(
                 id<MTLFunction> v_clr = [sh_lib newFunctionWithName:@"vs_dusk_shadow_clear"];
                 MTLRenderPipelineDescriptor* spd = [[MTLRenderPipelineDescriptor alloc] init];
                 spd.fragmentFunction = nil;
-                spd.depthAttachmentPixelFormat = MTLPixelFormatDepth16Unorm;
+                spd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
                 if (v_chunk) {
                     spd.vertexFunction = v_chunk;
                     scene->dusk_shadow_chunk_pso = [ctx->device newRenderPipelineStateWithDescriptor:spd error:&sh_err];
+                }
+                id<MTLFunction> v_iris = [sh_lib newFunctionWithName:@"vs_iris_shadow_chunk"];
+                if (v_iris) {
+                    MTLRenderPipelineDescriptor* ipd = [[MTLRenderPipelineDescriptor alloc] init];
+                    ipd.vertexFunction = v_iris;
+                    ipd.fragmentFunction = nil;
+                    ipd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+                    scene->iris_shadow_chunk_pso = [ctx->device newRenderPipelineStateWithDescriptor:ipd error:&sh_err];
                 }
                 if (v_ent) {
                     spd.vertexFunction = v_ent;
@@ -801,6 +972,41 @@ MetalityRtSceneHandle metality_rt_scene_create(
                 if (v_clr) {
                     spd.vertexFunction = v_clr;
                     scene->dusk_shadow_clear_pso = [ctx->device newRenderPipelineStateWithDescriptor:spd error:&sh_err];
+                }
+                id<MTLFunction> v_em = [sh_lib newFunctionWithName:@"vs_entity_shadow"];
+                id<MTLFunction> f_em = [sh_lib newFunctionWithName:@"fs_entity_shadow_cutout"];
+                if (v_em) {
+                    MTLRenderPipelineDescriptor* epd = [[MTLRenderPipelineDescriptor alloc] init];
+                    epd.vertexFunction = v_em;
+                    epd.fragmentFunction = nil;
+                    epd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+                    scene->entity_shadow_opaque_pso = [ctx->device newRenderPipelineStateWithDescriptor:epd error:&sh_err];
+                    if (f_em) {
+                        epd.fragmentFunction = f_em;
+                        scene->entity_shadow_cutout_pso = [ctx->device newRenderPipelineStateWithDescriptor:epd error:&sh_err];
+                    }
+                }
+            }
+            {
+                MTLSamplerDescriptor* esd = [[MTLSamplerDescriptor alloc] init];
+                esd.minFilter = MTLSamplerMinMagFilterNearest;
+                esd.magFilter = MTLSamplerMinMagFilterNearest;
+                esd.mipFilter = MTLSamplerMipFilterNotMipmapped;
+                esd.sAddressMode = MTLSamplerAddressModeClampToEdge;
+                esd.tAddressMode = MTLSamplerAddressModeClampToEdge;
+                scene->entity_shadow_sampler = [ctx->device newSamplerStateWithDescriptor:esd];
+
+                MTLTextureDescriptor* wtd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                               width:1 height:1 mipmapped:NO];
+                wtd.usage = MTLTextureUsageShaderRead;
+                wtd.storageMode = MTLStorageModeShared;
+                scene->entity_shadow_white_tex = [ctx->device newTextureWithDescriptor:wtd];
+                if (scene->entity_shadow_white_tex) {
+                    const uint32_t white_px = 0xFFFFFFFFu;
+                    [scene->entity_shadow_white_tex replaceRegion:MTLRegionMake2D(0, 0, 1, 1)
+                                                      mipmapLevel:0
+                                                        withBytes:&white_px
+                                                      bytesPerRow:4];
                 }
             }
             MTLDepthStencilDescriptor* dsd = [[MTLDepthStencilDescriptor alloc] init];
@@ -813,7 +1019,7 @@ MetalityRtSceneHandle metality_rt_scene_create(
             cdsd.depthWriteEnabled = YES;
             scene->dusk_shadow_clear_dss = [ctx->device newDepthStencilStateWithDescriptor:cdsd];
 
-            MTLTextureDescriptor* ftd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth16Unorm
+            MTLTextureDescriptor* ftd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
                                                                                            width:1
                                                                                           height:1
                                                                                        mipmapped:NO];
@@ -944,6 +1150,11 @@ bool metality_rt_scene_update_section_v2(
             uint8_t all_sprite = 1;
             uint8_t has_first = 0;
         };
+        struct BucketSample {
+            uint32_t key;
+            float x, y, z;
+            uint8_t open;
+        };
         struct PendingSolidEmitQuad {
             float qx, qy, qz;
             uint32_t w, h, fdir;
@@ -955,6 +1166,9 @@ bool metality_rt_scene_update_section_v2(
         std::vector<EmissiveBucket> small_buckets;
         std::vector<EmissiveBucket> weak_sprite_buckets;
         std::vector<EmissiveBucket> light_block_buckets;
+        std::vector<BucketSample> lava_samples;
+        std::vector<BucketSample> small_samples;
+        std::vector<BucketSample> weak_samples;
         std::vector<PendingSolidEmitQuad> pending_solid_emits;
 
         auto append_quads = [&](const MetalityPackedQuad* qptr, uint32_t count, bool is_translucent, bool is_cutout) {
@@ -1266,10 +1480,10 @@ bool metality_rt_scene_update_section_v2(
             entry.triangle_count = bvh_quad_count * 2u;
         }
 
-        // 驗證鄰格是否開放可安全前推 +0.42m（絕不推入 sub=1..13 實心半磚/門板或 tag=15 階梯內部）
+        // 驗證鄰格是否開放可安全前推 +0.42m（絕不推入 sub=1..13 實心半磚/門板或 tag=15 階梯內部，區段邊界外不盲推以免穿透鄰區段實心牆）
         auto is_cell_open_for_push = [&](int cx_i, int cy_i, int cz_i) -> bool {
             if (cx_i < 0 || cx_i > 15 || cy_i < 0 || cy_i > 15 || cz_i < 0 || cz_i > 15) {
-                return true;
+                return false;
             }
             const int16_t nslot = voxel_slot[(cy_i * 16 + cz_i) * 16 + cx_i];
             if (nslot < 0) {
@@ -1277,7 +1491,7 @@ bool metality_rt_scene_update_section_v2(
             }
             const auto& nblk = entry.voxel_blocks[static_cast<size_t>(nslot)];
             const uint8_t ntag = nblk.semantic_tag;
-            if (ntag == 0u || (ntag >= 9u && ntag <= 11u) || ntag == 13u) {
+            if (ntag == 0u || ntag == 8u || (ntag >= 9u && ntag <= 11u) || ntag == 13u) {
                 return true;
             }
             if (ntag == 14u && (nblk.emissive == 0u || nblk.emissive == 14u || nblk.emissive == 15u)) {
@@ -1321,9 +1535,16 @@ bool metality_rt_scene_update_section_v2(
                     const float pz_pos = open_push ? (fcz + nz * 0.42f) : (static_cast<float>(bz) + 0.5f);
 
                     if (pq.effective_tag == 4u) {
-                        const uint32_t lb = (static_cast<uint32_t>(by >> 3) * 2u + static_cast<uint32_t>(bz >> 3)) * 2u
-                                          + static_cast<uint32_t>(bx >> 3);
-                        auto& b = lava_buckets[lb & 7u];
+                        const uint32_t lb_key = ((static_cast<uint32_t>(by >> 3) * 2u + static_cast<uint32_t>(bz >> 3)) * 2u
+                                              + static_cast<uint32_t>(bx >> 3)) & 7u;
+                        auto& b = lava_buckets[lb_key];
+                        if (open_push) {
+                            b.open_sx += px_pos;
+                            b.open_sy += py_pos;
+                            b.open_sz += pz_pos;
+                            b.open_cnt += 1u;
+                        }
+                        lava_samples.push_back({lb_key, px_pos, py_pos, pz_pos, static_cast<uint8_t>(open_push ? 1u : 0u)});
                         b.sx += px_pos;
                         b.sy += py_pos;
                         b.sz += pz_pos;
@@ -1351,6 +1572,7 @@ bool metality_rt_scene_update_section_v2(
                             b.open_sz += pz_pos;
                             b.open_cnt += 1u;
                         }
+                        small_samples.push_back({sb, px_pos, py_pos, pz_pos, static_cast<uint8_t>(open_push ? 1u : 0u)});
                         b.sx += px_pos;
                         b.sy += py_pos;
                         b.sz += pz_pos;
@@ -1390,31 +1612,35 @@ bool metality_rt_scene_update_section_v2(
             const float bb = static_cast<float>((blk.tint_rgb >> 16) & 0xFFu) / 255.0f;
             const uint32_t cat = classify_light_category(blk.semantic_tag, br, bg, bb);
             EmissiveBucket* b_ptr = nullptr;
+            uint32_t bucket_key = 0u;
             bool in_small = false;
             if (blk.emissive <= 8u) {
                 if (weak_sprite_buckets.empty()) {
                     weak_sprite_buckets.resize(64u * kNumLightCats);
                 }
-                const uint32_t wb = cat * 64u
-                                  + (static_cast<uint32_t>(blk.ly >> 2) * 4u + static_cast<uint32_t>(blk.lz >> 2)) * 4u
-                                  + static_cast<uint32_t>(blk.lx >> 2);
-                b_ptr = &weak_sprite_buckets[wb];
+                bucket_key = cat * 64u
+                           + (static_cast<uint32_t>(blk.ly >> 2) * 4u + static_cast<uint32_t>(blk.lz >> 2)) * 4u
+                           + static_cast<uint32_t>(blk.lx >> 2);
+                b_ptr = &weak_sprite_buckets[bucket_key];
             } else {
                 if (small_buckets.empty()) {
                     small_buckets.resize(512u * kNumLightCats);
                 }
-                const uint32_t sb = cat * 512u
-                                  + (static_cast<uint32_t>(blk.ly >> 1) * 8u + static_cast<uint32_t>(blk.lz >> 1)) * 8u
-                                  + static_cast<uint32_t>(blk.lx >> 1);
-                b_ptr = &small_buckets[sb];
+                bucket_key = cat * 512u
+                           + (static_cast<uint32_t>(blk.ly >> 1) * 8u + static_cast<uint32_t>(blk.lz >> 1)) * 8u
+                           + static_cast<uint32_t>(blk.lx >> 1);
+                b_ptr = &small_buckets[bucket_key];
                 in_small = true;
             }
             auto& b = *b_ptr;
             const float cx_blk = static_cast<float>(blk.lx) + 0.5f;
-            const float cy_blk = static_cast<float>(blk.ly) + 0.55f;
+            const float cy_blk = static_cast<float>(blk.ly) + 0.50f;
             const float cz_blk = static_cast<float>(blk.lz) + 0.5f;
             if (in_small) {
                 b.block_mask |= static_cast<uint8_t>(1u << ((blk.lx & 1) | ((blk.ly & 1) << 1) | ((blk.lz & 1) << 2)));
+                small_samples.push_back({bucket_key, cx_blk, cy_blk, cz_blk, 1u});
+            } else {
+                weak_samples.push_back({bucket_key, cx_blk, cy_blk, cz_blk, 1u});
             }
             if (!b.has_first) {
                 b.first_x = cx_blk;
@@ -1436,23 +1662,63 @@ bool metality_rt_scene_update_section_v2(
             b.max_emit = std::max(b.max_emit, blk.emissive);
             b.any_sprite = 1u;
         }
-        for (const auto& b : lava_buckets) {
+        auto snap_to_member = [](const std::vector<BucketSample>& samples, uint32_t key, bool prefer_open,
+                                 float& cx, float& cy, float& cz) -> bool {
+            bool found = false;
+            float best_d2 = 1e30f;
+            float bx = cx, by = cy, bz = cz;
+            for (const auto& s : samples) {
+                if (s.key != key) continue;
+                if (prefer_open && s.open == 0u) continue;
+                const float dx = s.x - cx;
+                const float dy = s.y - cy;
+                const float dz = s.z - cz;
+                const float d2 = dx * dx + dy * dy + dz * dz;
+                if (!found || d2 < best_d2) {
+                    best_d2 = d2;
+                    bx = s.x;
+                    by = s.y;
+                    bz = s.z;
+                    found = true;
+                }
+            }
+            if (found) {
+                cx = bx;
+                cy = by;
+                cz = bz;
+            }
+            return found;
+        };
+        for (uint32_t lbi = 0u; lbi < 8u; ++lbi) {
+            const auto& b = lava_buckets[lbi];
             if (b.cnt == 0u) continue;
-            const float inv_c = 1.0f / static_cast<float>(b.cnt);
             const float unit_pow = (b.max_emit >= 10u) ? 24.0f : 7.0f;
             const float pwr = std::min(130.0f, unit_pow * std::pow(static_cast<float>(b.cnt), 0.48f));
             const float rad = (b.max_emit >= 10u) ? 2.40f : 1.15f;
+            float lcx, lcy, lcz;
+            if (b.open_cnt > 0u) {
+                const float inv_o = 1.0f / static_cast<float>(b.open_cnt);
+                lcx = b.open_sx * inv_o;
+                lcy = b.open_sy * inv_o;
+                lcz = b.open_sz * inv_o;
+            } else {
+                const float inv_c = 1.0f / static_cast<float>(b.cnt);
+                lcx = b.sx * inv_c;
+                lcy = b.sy * inv_c;
+                lcz = b.sz * inv_c;
+            }
+            snap_to_member(lava_samples, lbi, b.open_cnt > 0u, lcx, lcy, lcz);
             entry.emissive_clusters.push_back({
-                b.sx * inv_c, b.sy * inv_c, b.sz * inv_c, pwr, 1.00f, 0.30f, 0.030f, rad
+                lcx, lcy, lcz, pwr, 1.00f, 0.30f, 0.030f, rad
             });
         }
         for (const auto& lb : light_block_buckets) {
             if (lb.cnt == 0u) continue;
             const float inv_c = 1.0f / static_cast<float>(lb.cnt);
             const uint32_t u_blocks = std::max<uint32_t>(1u, static_cast<uint32_t>(__builtin_popcount(lb.block_mask)));
-            const float pwr = std::min(28.0f, 14.0f * std::pow(static_cast<float>(u_blocks), 0.35f));
+            const float pwr = std::min(23.0f, 11.5f * std::pow(static_cast<float>(u_blocks), 0.35f));
             entry.emissive_clusters.push_back({
-                lb.sx * inv_c, lb.sy * inv_c, lb.sz * inv_c, pwr, 1.00f, 0.96f, 0.88f, 1.35f
+                lb.sx * inv_c, lb.sy * inv_c, lb.sz * inv_c, pwr, 1.00f, 0.82f, 0.60f, 1.35f
             });
         }
         if (!small_buckets.empty() || !weak_sprite_buckets.empty()) {
@@ -1461,7 +1727,7 @@ bool metality_rt_scene_update_section_v2(
                 {0.14f, 0.88f, 1.00f}, // 1 SoulCyan
                 {0.82f, 0.36f, 1.00f}, // 2 VioletPearl
                 {0.32f, 1.00f, 0.46f}, // 3 EmeraldGreen
-                {0.52f, 0.94f, 1.00f}, // 4 AquaWhite
+                {1.00f, 0.88f, 0.74f}, // 4 AquaWhite
                 {1.00f, 0.14f, 0.08f}, // 5 RubyRed
                 {1.00f, 0.72f, 0.24f}, // 6 GoldOchre
             };
@@ -1470,15 +1736,19 @@ bool metality_rt_scene_update_section_v2(
                 17.0f, // 1 SoulCyan
                 15.0f, // 2 VioletPearl
                 16.0f, // 3 EmeraldGreen
-                19.0f, // 4 AquaWhite
+                16.0f, // 4 AquaWhite
                 11.0f, // 5 RubyRed
                 18.0f, // 6 GoldOchre
             };
-            auto emit_bucket_table = [&](const std::vector<EmissiveBucket>& buckets, uint32_t per_cat, float cnt_exp, bool use_block_mask) {
+            auto emit_bucket_table = [&](const std::vector<EmissiveBucket>& buckets,
+                                         const std::vector<BucketSample>& samples,
+                                         uint32_t per_cat, float cnt_exp, bool use_block_mask,
+                                         float ef_exp, float max_pwr, float sprite_rad) {
                 if (buckets.empty()) return;
                 for (uint32_t cat = 0; cat < kNumLightCats; ++cat) {
                     for (uint32_t i = 0; i < per_cat; ++i) {
-                        const auto& b = buckets[cat * per_cat + i];
+                        const uint32_t key = cat * per_cat + i;
+                        const auto& b = buckets[key];
                         if (b.cnt == 0u) continue;
                         const float max_rgb = std::max({b.sr, b.sg, b.sb});
                         float cr = kCatFallbackRgb[cat][0];
@@ -1494,9 +1764,9 @@ bool metality_rt_scene_update_section_v2(
                             ? static_cast<uint32_t>(__builtin_popcount(b.block_mask))
                             : b.cnt;
                         const float ef = static_cast<float>(b.max_emit) / 15.0f;
-                        const float pwr = std::min(54.0f, kCatUnitPower[cat] * std::pow(ef, 1.35f) * std::pow(static_cast<float>(unique_blocks), cnt_exp));
+                        const float pwr = std::min(max_pwr, kCatUnitPower[cat] * std::pow(ef, ef_exp) * std::pow(static_cast<float>(unique_blocks), cnt_exp));
                         const float rad = b.all_sprite
-                            ? 0.28f
+                            ? sprite_rad
                             : std::clamp(0.45f * std::sqrt(static_cast<float>(unique_blocks)), 0.38f, 1.35f);
                         float cx, cy, cz;
                         if (b.open_cnt > 0u) {
@@ -1510,7 +1780,7 @@ bool metality_rt_scene_update_section_v2(
                             cy = b.sy * inv_c;
                             cz = b.sz * inv_c;
                         }
-                        if (b.has_first) {
+                        if (!snap_to_member(samples, key, b.open_cnt > 0u, cx, cy, cz) && b.has_first) {
                             const int ibx = std::clamp(static_cast<int>(std::floor(cx)), 0, 15);
                             const int iby = std::clamp(static_cast<int>(std::floor(cy)), 0, 15);
                             const int ibz = std::clamp(static_cast<int>(std::floor(cz)), 0, 15);
@@ -1532,8 +1802,8 @@ bool metality_rt_scene_update_section_v2(
                     }
                 }
             };
-            emit_bucket_table(small_buckets, 512u, 0.72f, true);
-            emit_bucket_table(weak_sprite_buckets, 64u, 0.45f, false);
+            emit_bucket_table(small_buckets, small_samples, 512u, 0.72f, true, 1.35f, 54.0f, 0.28f);
+            emit_bucket_table(weak_sprite_buckets, weak_samples, 64u, 0.28f, false, 2.50f, 4.2f, 0.18f);
         }
 
         if (bvh_quad_count > 0u) {
@@ -1551,32 +1821,7 @@ bool metality_rt_scene_update_section_v2(
         }
 
         if (scene->hardware_bvh && bvh_quad_count > 0u) {
-            MTLAccelerationStructureTriangleGeometryDescriptor* geo =
-                [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
-            geo.vertexBuffer = entry.vertex_buffer;
-            geo.vertexFormat = MTLAttributeFormatFloat3;
-            geo.vertexStride = sizeof(MTLPackedFloat3);
-            geo.triangleCount = entry.triangle_count;
-            geo.opaque = YES;
-
-            MTLPrimitiveAccelerationStructureDescriptor* blas_desc =
-                [MTLPrimitiveAccelerationStructureDescriptor descriptor];
-            blas_desc.geometryDescriptors = @[ geo ];
-#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
-            if (@available(macOS 26.0, *)) {
-                blas_desc.usage = MTLAccelerationStructureUsagePreferFastIntersection;
-            }
-#endif
-
-            MTLAccelerationStructureSizes sizes =
-                [scene->device accelerationStructureSizesWithDescriptor:blas_desc];
-            entry.blas = [scene->device newAccelerationStructureWithSize:sizes.accelerationStructureSize];
-            if (!entry.blas) {
-                return false;
-            }
-            // 延後至渲染執行緒重建 TLAS 前以單一 batches encoder 平行建置 BLAS，徹底免除 worker waitUntilCompleted 鎖步卡頓
-            entry.blas_desc = blas_desc;
-            entry.blas_scratch_size = std::max<NSUInteger>(256u, (sizes.buildScratchBufferSize + 255u) & ~255u);
+            // Defer BLAS descriptor & Metal object allocation to metality_rt_scene_rebuild_tlas so non-RT packs (Dusk) incur zero BLAS memory/driver overhead.
             entry.blas_needs_build = true;
         }
 
@@ -1601,13 +1846,29 @@ bool metality_rt_scene_update_section_v2(
             const int32_t sx_c = sec_x * 16 + 8;
             const int32_t sy_c = sec_y * 16 + 8;
             const int32_t sz_c = sec_z * 16 + 8;
+            const bool small_scene = (scene->sections.size() <= 32u);
+            if (!scene->c0_cache_valid || small_scene ||
+                (std::fabs(static_cast<float>(sx_c) - scene->c0_cache_cam[0]) <= 80.0f &&
+                 std::fabs(static_cast<float>(sz_c) - scene->c0_cache_cam[2]) <= 80.0f)) {
+                scene->c0_sections_generation += 1u;
+            }
+            if (!scene->c1_cache_valid || small_scene ||
+                (std::fabs(static_cast<float>(sx_c) - scene->c1_cache_cam[0]) <= 128.0f &&
+                 std::fabs(static_cast<float>(sz_c) - scene->c1_cache_cam[2]) <= 128.0f)) {
+                scene->c1_sections_generation += 1u;
+            }
             const int32_t v_cy = scene->voxel_origin_init
                 ? (scene->voxel_origin[1] + static_cast<int32_t>(kVoxelGridY / 2u))
                 : scene->voxel_cam_iy;
-            if (!scene->voxel_origin_init ||
-                (std::abs(sx_c - scene->voxel_cam_ix) <= 96 &&
-                 (std::abs(sy_c - scene->voxel_cam_iy) <= 64 || std::abs(sy_c - v_cy) <= 64) &&
-                 std::abs(sz_c - scene->voxel_cam_iz) <= 96)) {
+            if (!scene->voxel_origin_init || small_scene ||
+                (std::abs(sx_c - scene->voxel_cam_ix) <= 32 &&
+                 (std::abs(sy_c - scene->voxel_cam_iy) <= 32 || std::abs(sy_c - v_cy) <= 32) &&
+                 std::abs(sz_c - scene->voxel_cam_iz) <= 32)) {
+                scene->immediate_section_dirty = true;
+                scene->near_section_dirty = true;
+            } else if (std::abs(sx_c - scene->voxel_cam_ix) <= 96 &&
+                       (std::abs(sy_c - scene->voxel_cam_iy) <= 64 || std::abs(sy_c - v_cy) <= 64) &&
+                       std::abs(sz_c - scene->voxel_cam_iz) <= 96) {
                 scene->near_section_dirty = true;
             }
         }
@@ -1650,13 +1911,29 @@ void metality_rt_scene_remove_section(
     const int32_t sx_c = sec_x * 16 + 8;
     const int32_t sy_c = sec_y * 16 + 8;
     const int32_t sz_c = sec_z * 16 + 8;
+    const bool small_scene = (scene->sections.size() <= 32u);
+    if (!scene->c0_cache_valid || small_scene ||
+        (std::fabs(static_cast<float>(sx_c) - scene->c0_cache_cam[0]) <= 80.0f &&
+         std::fabs(static_cast<float>(sz_c) - scene->c0_cache_cam[2]) <= 80.0f)) {
+        scene->c0_sections_generation += 1u;
+    }
+    if (!scene->c1_cache_valid || small_scene ||
+        (std::fabs(static_cast<float>(sx_c) - scene->c1_cache_cam[0]) <= 128.0f &&
+         std::fabs(static_cast<float>(sz_c) - scene->c1_cache_cam[2]) <= 128.0f)) {
+        scene->c1_sections_generation += 1u;
+    }
     const int32_t v_cy = scene->voxel_origin_init
         ? (scene->voxel_origin[1] + static_cast<int32_t>(kVoxelGridY / 2u))
         : scene->voxel_cam_iy;
-    if (!scene->voxel_origin_init ||
-        (std::abs(sx_c - scene->voxel_cam_ix) <= 96 &&
-         (std::abs(sy_c - scene->voxel_cam_iy) <= 64 || std::abs(sy_c - v_cy) <= 64) &&
-         std::abs(sz_c - scene->voxel_cam_iz) <= 96)) {
+    if (!scene->voxel_origin_init || small_scene ||
+        (std::abs(sx_c - scene->voxel_cam_ix) <= 32 &&
+         (std::abs(sy_c - scene->voxel_cam_iy) <= 32 || std::abs(sy_c - v_cy) <= 32) &&
+         std::abs(sz_c - scene->voxel_cam_iz) <= 32)) {
+        scene->immediate_section_dirty = true;
+        scene->near_section_dirty = true;
+    } else if (std::abs(sx_c - scene->voxel_cam_ix) <= 96 &&
+               (std::abs(sy_c - scene->voxel_cam_iy) <= 64 || std::abs(sy_c - v_cy) <= 64) &&
+               std::abs(sz_c - scene->voxel_cam_iz) <= 96) {
         scene->near_section_dirty = true;
     }
 }
@@ -1665,6 +1942,11 @@ void metality_rt_scene_clear_all(MetalityRtSceneHandle scene) {
     if (!scene) return;
     std::lock_guard<std::mutex> lock(scene->sections_mutex);
     scene->sections.clear();
+    scene->chunk_heightmaps.clear();
+    scene->hmap_generation += 1u;
+    scene->last_voxel_hmap_gen = 0u;
+    scene->shadow_section_list.clear();
+    scene->shadow_section_list_gen = 0;
     scene->active_quad_section_count.store(0u, std::memory_order_relaxed);
     scene->pending_compact_batches.clear();
     scene->cached_emissive_clusters.clear();
@@ -1674,6 +1956,7 @@ void metality_rt_scene_clear_all(MetalityRtSceneHandle scene) {
     scene->dynamic_lights.clear();
     scene->water_ripples.clear();
     scene->entity_shadows.clear();
+    scene->entity_mesh_draws.clear();
     scene->cached_tlas_entries.clear();
     scene->active_blas_list.clear();
     scene->active_blas_resources.clear();
@@ -1687,21 +1970,55 @@ void metality_rt_scene_clear_all(MetalityRtSceneHandle scene) {
     scene->voxel_cam_ix = 0x3FFFFFFF;
     scene->voxel_cam_iy = 0x3FFFFFFF;
     scene->voxel_cam_iz = 0x3FFFFFFF;
+    scene->immediate_section_dirty = true;
     scene->near_section_dirty = true;
     scene->voxel_flags = 0u;
-    scene->last_voxel_gen = 0u;
     scene->last_voxel_rebuild_frame = 0u;
     scene->last_tlas_topo_frame = 0u;
+    scene->c0_cache_valid = false;
     scene->c1_cache_valid = false;
     scene->c2_cache_valid = false;
     scene->has_last_tlas_cam = false;
     scene->sections_generation += 1u;
+    scene->c0_sections_generation += 1u;
+    scene->c1_sections_generation += 1u;
     for (uint32_t s = 0; s < kRtRingSlots; ++s) {
         if (scene->voxel_grid_ring[s] != nil && scene->voxel_grid_ring[s].contents != nullptr) {
             std::memset(scene->voxel_grid_ring[s].contents, 0, kVoxelGridBufferBytes);
         }
         scene->tlas_ring_topo_gen[s] = 0u;
     }
+}
+
+void metality_rt_scene_set_chunk_heightmap(
+    MetalityRtSceneHandle scene,
+    int32_t chunk_x,
+    int32_t chunk_z,
+    const uint16_t* packed_hmap_256
+) {
+    if (!scene) return;
+    std::lock_guard<std::mutex> lock(scene->sections_mutex);
+    const ChunkKey2D key{chunk_x, chunk_z};
+    if (!packed_hmap_256) {
+        if (scene->chunk_heightmaps.erase(key) > 0u) {
+            scene->hmap_generation += 1u;
+        }
+    } else {
+        auto& dst = scene->chunk_heightmaps[key];
+        std::memcpy(dst.data(), packed_hmap_256, 256u * sizeof(uint16_t));
+        scene->hmap_generation += 1u;
+    }
+    if (!scene->voxel_origin_init || scene->sections.size() <= 32u) {
+        scene->near_section_dirty = true;
+    }
+}
+
+void metality_rt_scene_remove_chunk_heightmap(
+    MetalityRtSceneHandle scene,
+    int32_t chunk_x,
+    int32_t chunk_z
+) {
+    metality_rt_scene_set_chunk_heightmap(scene, chunk_x, chunk_z, nullptr);
 }
 
 void metality_rt_scene_set_dynamic_lights(
@@ -1767,9 +2084,185 @@ void metality_rt_scene_set_entity_shadows(
     }
 }
 
+void metality_rt_scene_set_entity_mesh_draws(
+    MetalityRtSceneHandle scene,
+    const MetalityEntityMeshDraw* draws,
+    uint32_t draw_count
+) {
+    if (!scene) return;
+    std::lock_guard<std::mutex> lock(scene->sections_mutex);
+    scene->entity_mesh_draws.clear();
+    if (!draws || draw_count == 0u) {
+        return;
+    }
+    const uint32_t clamped = std::min<uint32_t>(draw_count, 512u);
+    scene->entity_mesh_draws.assign(draws, draws + clamped);
+}
+
 } // extern "C"
 
 namespace {
+
+void pack_emissive_lights_locked(
+    MetalityRayTracingSceneImpl* scene,
+    float cam_x,
+    float cam_y,
+    float cam_z,
+    const float* opt_view_rot,
+    const float* opt_proj
+) {
+    if (!scene || !scene->emissive_light_buf) {
+        return;
+    }
+    constexpr float kMaxLightCamDist = 240.0f;
+    constexpr float kMaxLightCamDist2 = kMaxLightCamDist * kMaxLightCamDist;
+    constexpr float kFadeStartDist = 152.0f;
+    constexpr float kInvFadeSpan = 1.0f / (kMaxLightCamDist - kFadeStartDist);
+
+    if (scene->emissive_cache_gen != scene->sections_generation) {
+        scene->cached_emissive_clusters.clear();
+        for (const auto& kv : scene->sections) {
+            const auto& sec = kv.second;
+            if (sec.emissive_clusters.empty()) continue;
+            const float bx = static_cast<float>(sec.sec_x) * 16.0f;
+            const float by = static_cast<float>(sec.sec_y) * 16.0f;
+            const float bz = static_cast<float>(sec.sec_z) * 16.0f;
+            for (const auto& c : sec.emissive_clusters) {
+                scene->cached_emissive_clusters.push_back({
+                    bx + c.lx, by + c.ly, bz + c.lz,
+                    c.power, c.r, c.g, c.b, c.radius
+                });
+            }
+        }
+        scene->emissive_cache_gen = scene->sections_generation;
+    }
+
+    const bool use_frustum = (opt_view_rot != nullptr && opt_proj != nullptr &&
+                              std::fabs(opt_proj[0]) > 0.05f && std::fabs(opt_proj[5]) > 0.05f);
+    const float fx = use_frustum ? std::fabs(opt_proj[0]) : 1.0f;
+    const float fy = use_frustum ? std::fabs(opt_proj[5]) : 1.0f;
+    const float pad_scale_x = std::sqrt(1.0f + fx * fx);
+    const float pad_scale_y = std::sqrt(1.0f + fy * fy);
+
+    auto compute_score = [&](float dx, float dy, float dz, float power, float dist2, float cam_fade) -> float {
+        const float p_weight = std::pow(std::clamp(power, 1.0f, 130.0f), 0.70f);
+        const float cam_dist = std::sqrt(dist2);
+        if (use_frustum) {
+            const float vx = opt_view_rot[0] * dx + opt_view_rot[4] * dy + opt_view_rot[8] * dz;
+            const float vy = opt_view_rot[1] * dx + opt_view_rot[5] * dy + opt_view_rot[9] * dz;
+            const float vz = opt_view_rot[2] * dx + opt_view_rot[6] * dy + opt_view_rot[10] * dz;
+            const float depth = -vz;
+            const float max_r = std::clamp(std::sqrt(std::max(power, 0.5f)) * 3.6f + 2.5f, 6.0f, 34.0f);
+            const float fwd_depth = std::max(depth, 0.0f);
+            const bool in_frustum =
+                (depth > -max_r) &&
+                (std::fabs(vx) * fx <= fwd_depth + max_r * pad_scale_x) &&
+                (std::fabs(vy) * fy <= fwd_depth + max_r * pad_scale_y);
+            if (in_frustum) {
+                const float denom_z = std::max(depth, 1.0f);
+                const float ndc_x = (vx * fx) / denom_z;
+                const float ndc_y = (vy * fy) / denom_z;
+                const float center_boost = 1.0f + 0.35f / (1.0f + 0.5f * (ndc_x * ndc_x + ndc_y * ndc_y));
+                return (p_weight * 32.0f * center_boost * cam_fade) / (cam_dist + 28.0f);
+            }
+            return (p_weight * cam_fade) / (dist2 + 16.0f);
+        }
+        return (p_weight * cam_fade) / (cam_dist + 28.0f);
+    };
+
+    auto& candidates = scene->scored_lights_scratch;
+    candidates.clear();
+    const size_t est_cap = std::min<size_t>(scene->cached_emissive_clusters.size() + scene->dynamic_lights.size(), kMaxEmissiveLights);
+    if (candidates.capacity() < est_cap) {
+        candidates.reserve(est_cap);
+    }
+    for (const auto& c : scene->cached_emissive_clusters) {
+        const float dx = c.wx - cam_x;
+        const float dy = c.wy - cam_y;
+        const float dz = c.wz - cam_z;
+        const float dist2 = dx * dx + dy * dy + dz * dz;
+        if (dist2 <= kMaxLightCamDist2) {
+            float cam_fade = 1.0f;
+            if (dist2 > kFadeStartDist * kFadeStartDist) {
+                const float cam_dist = std::sqrt(dist2);
+                const float t = std::clamp((cam_dist - kFadeStartDist) * kInvFadeSpan, 0.0f, 1.0f);
+                cam_fade = 1.0f - t * t * (3.0f - 2.0f * t);
+            }
+            if (cam_fade > 0.002f) {
+                const float score = compute_score(dx, dy, dz, c.power, dist2, cam_fade);
+                candidates.push_back({dx, dy, dz, c.power, c.r * cam_fade, c.g * cam_fade, c.b * cam_fade, c.radius, score});
+            }
+        }
+    }
+    for (const auto& dl : scene->dynamic_lights) {
+        float dx = dl.wx - cam_x;
+        float dy = dl.wy - cam_y;
+        float dz = dl.wz - cam_z;
+        const float raw_dist2 = dx * dx + dy * dy + dz * dz;
+        // 僅針對貼身手持光源（距離攝影機 < 1.2m）於陷入實心方塊時往攝影機方向微幅拉回 <= 0.35m，
+        // 絕不對遠處實體光源執行 dx*=0.5f 穿牆傳送！
+        if (raw_dist2 < 1.2f * 1.2f && raw_dist2 > 1e-4f && scene->voxel_grid_buf && !scene->sections.empty()) {
+            const uint8_t* grid = static_cast<const uint8_t*>(scene->voxel_grid_buf.contents);
+            const int32_t gx = static_cast<int32_t>(std::floor(dl.wx)) - scene->voxel_origin[0];
+            const int32_t gy = static_cast<int32_t>(std::floor(dl.wy)) - scene->voxel_origin[1];
+            const int32_t gz = static_cast<int32_t>(std::floor(dl.wz)) - scene->voxel_origin[2];
+            if (gx >= 0 && gx < static_cast<int32_t>(kVoxelGridX) &&
+                gy >= 0 && gy < static_cast<int32_t>(kVoxelGridY) &&
+                gz >= 0 && gz < static_cast<int32_t>(kVoxelGridZ)) {
+                const uint8_t v = grid[(static_cast<uint32_t>(gy) * kVoxelGridZ + static_cast<uint32_t>(gz)) * kVoxelGridX + static_cast<uint32_t>(gx)];
+                const uint32_t tag = static_cast<uint32_t>(v >> 4u);
+                const uint32_t sub = static_cast<uint32_t>(v & 0xFu);
+                const bool is_solid = (v != 0u) && (
+                    (tag >= 1u && tag <= 7u && tag != 3u) ||
+                    tag == 12u ||
+                    tag == 15u ||
+                    (tag == 14u && sub >= 1u && sub <= 13u)
+                );
+                if (is_solid) {
+                    const float dlen = std::sqrt(raw_dist2);
+                    const float pull = std::min(0.35f, dlen * 0.5f);
+                    const float scale = (dlen - pull) / dlen;
+                    dx *= scale;
+                    dy *= scale;
+                    dz *= scale;
+                }
+            }
+        }
+        const float dist2 = dx * dx + dy * dy + dz * dz;
+        if (dist2 <= kMaxLightCamDist2) {
+            float cam_fade = 1.0f;
+            if (dist2 > kFadeStartDist * kFadeStartDist) {
+                const float cam_dist = std::sqrt(dist2);
+                const float t = std::clamp((cam_dist - kFadeStartDist) * kInvFadeSpan, 0.0f, 1.0f);
+                cam_fade = 1.0f - t * t * (3.0f - 2.0f * t);
+            }
+            if (cam_fade > 0.002f) {
+                const float score = compute_score(dx, dy, dz, dl.power, dist2, cam_fade) * 4.0f;
+                candidates.push_back({dx, dy, dz, dl.power, dl.r * cam_fade, dl.g * cam_fade, dl.b * cam_fade, dl.radius, score});
+            }
+        }
+    }
+
+    const uint32_t emit_n = std::min<uint32_t>(kMaxEmissiveLights, static_cast<uint32_t>(candidates.size()));
+    if (emit_n > 0u) {
+        std::partial_sort(
+            candidates.begin(),
+            candidates.begin() + emit_n,
+            candidates.end(),
+            [](const MetalityRayTracingSceneImpl::ScoredLight& a, const MetalityRayTracingSceneImpl::ScoredLight& b) {
+                return a.score > b.score;
+            }
+        );
+    }
+    RtVec4* lbuf = static_cast<RtVec4*>(scene->emissive_light_buf.contents);
+    lbuf[0] = {static_cast<float>(emit_n), 0.0f, 0.0f, 0.0f};
+    for (uint32_t li = 0; li < emit_n; ++li) {
+        const auto& sl = candidates[li];
+        lbuf[1u + 2u * li] = {sl.dx, sl.dy, sl.dz, sl.power};
+        lbuf[2u + 2u * li] = {sl.r, sl.g, sl.b, sl.radius};
+    }
+    scene->active_emissive_light_count = emit_n;
+}
 
 void sync_world_data_locked(
     MetalityContext* ctx,
@@ -1829,12 +2322,16 @@ void sync_world_data_locked(
                                     std::abs(cam_ix - scene->voxel_cam_ix) >= 32 ||
                                     std::abs(desired_origin_y - scene->voxel_origin[1]) >= 16 ||
                                     std::abs(cam_iz - scene->voxel_cam_iz) >= 32;
-        const bool voxel_dirty = scene->near_section_dirty || (scene->sections_generation != scene->last_voxel_gen);
+        const bool voxel_dirty = scene->immediate_section_dirty ||
+                                 scene->near_section_dirty ||
+                                 (scene->sections_generation != scene->last_voxel_gen) ||
+                                 (scene->hmap_generation != scene->last_voxel_hmap_gen);
+        const uint64_t voxel_cadence = scene->immediate_section_dirty ? 6u : (scene->near_section_dirty ? 24u : 45u);
         const bool voxel_cadence_ready =
             (scene->last_voxel_gen == 0u) ||
             (scene->sections.size() <= 32u) ||
             (cur_frame == 0u) ||
-            (cur_frame >= scene->last_voxel_rebuild_frame + 8u) ||
+            (cur_frame >= scene->last_voxel_rebuild_frame + voxel_cadence) ||
             (cur_frame < scene->last_voxel_rebuild_frame);
         if (scene->voxel_grid_buf && (origin_shifted || (voxel_dirty && voxel_cadence_ready))) {
             uint32_t chosen = UINT32_MAX;
@@ -1920,7 +2417,7 @@ void sync_world_data_locked(
             auto mark_macro = [](uint32_t* mask_buf, int32_t gx, int32_t gy, int32_t gz) {
                 const uint32_t mb = (static_cast<uint32_t>(gy >> 3) * 64u + static_cast<uint32_t>(gz >> 3)) * 64u
                                   + static_cast<uint32_t>(gx >> 3);
-                mask_buf[mb >> 5u] |= (1u << (mb & 31u));
+                __atomic_fetch_or(&mask_buf[mb >> 5u], 1u << (mb & 31u), __ATOMIC_RELAXED);
             };
             bool any_water = false;
             bool any_wide_water = false;
@@ -1938,14 +2435,23 @@ void sync_world_data_locked(
             const int32_t wide_ox = v_ox - 256;
             const int32_t wide_oz = v_oz - 256;
 
-            for (const auto& kv : scene->sections) {
-                const auto& sec = kv.second;
+            struct VoxelBucketAccum {
+                bool any_water = false;
+                bool any_wide_water = false;
+                bool any_stained_glass = false;
+                int32_t water_y_min = 999999;
+                int32_t water_y_max = -999999;
+                std::vector<uint32_t> top_water_cells;
+                std::vector<uint32_t> bottom_water_cells;
+            };
+
+            auto process_section = [&](const SectionRtEntry& sec, VoxelBucketAccum& acc) {
                 const int32_t base_wx = sec.sec_x * 16;
                 const int32_t base_wy = sec.sec_y * 16;
                 const int32_t base_wz = sec.sec_z * 16;
                 if (base_wx + 15 < wide_ox || base_wx >= wide_ox + 1024 ||
                     base_wz + 15 < wide_oz || base_wz >= wide_oz + 1024) {
-                    continue;
+                    return;
                 }
                 const bool sec_in_512_xz =
                     (base_wx + 15 >= v_ox) && (base_wx < v_ox + static_cast<int32_t>(kVoxelGridX)) &&
@@ -1963,7 +2469,7 @@ void sync_world_data_locked(
                         if (sx >= 0 && sx < 1024 && sz >= 0 && sz < 1024) {
                             const uint32_t bit_idx = static_cast<uint32_t>(sz) * 1024u + static_cast<uint32_t>(sx);
                             sea_water_mask[bit_idx >> 5u] |= (1u << (bit_idx & 31u));
-                            any_wide_water = true;
+                            acc.any_wide_water = true;
                         }
                     }
 
@@ -2008,7 +2514,7 @@ void sync_world_data_locked(
                         if (enc_wtop > top_water_hmap[col]) {
                             top_water_hmap[col] = enc_wtop;
                         }
-                        any_wide_water = true;
+                        acc.any_wide_water = true;
                     }
 
                     const int32_t gy = wy - v_oy;
@@ -2019,7 +2525,7 @@ void sync_world_data_locked(
                         const uint32_t packed_top = (static_cast<uint32_t>(gy) << 18)
                                                   | (static_cast<uint32_t>(gz) << 9)
                                                   | static_cast<uint32_t>(gx);
-                        top_water_cells.push_back(packed_top);
+                        acc.top_water_cells.push_back(packed_top);
                     }
 
                     if (gy >= 0 && gy < static_cast<int32_t>(kVoxelGridY)) {
@@ -2030,22 +2536,71 @@ void sync_world_data_locked(
                             grid[idx] = static_cast<uint8_t>(((blk.semantic_tag & 0xFu) << 4) | (blk.emissive & 0xFu));
                         }
                         if (blk.semantic_tag == 3u) {
-                            any_water = true;
-                            water_y_min = std::min(water_y_min, wy);
-                            water_y_max = std::max(water_y_max, wy);
+                            acc.any_water = true;
+                            acc.water_y_min = std::min(acc.water_y_min, wy);
+                            acc.water_y_max = std::max(acc.water_y_max, wy);
                             mark_macro(water_macro, gx, gy, gz);
                             if ((blk.face_mask & 0x2u) != 0u) {
                                 const uint32_t packed_bot = (static_cast<uint32_t>(gy) << 18)
                                                           | (static_cast<uint32_t>(gz) << 9)
                                                           | static_cast<uint32_t>(gx);
-                                bottom_water_cells.push_back(packed_bot);
+                                acc.bottom_water_cells.push_back(packed_bot);
                             }
                         } else if (blk.semantic_tag == 8u && blk.emissive >= 2u) {
-                            any_stained_glass = true;
+                            acc.any_stained_glass = true;
                             mark_macro(glass_macro, gx, gy, gz);
+                            // Conservatively mark adjacent 8x8x8 macro cell(s) across boundaries so +/-0.22m frame penumbra probes never miss glass.
+                            if ((gx & 7) == 0 && gx > 0) mark_macro(glass_macro, gx - 1, gy, gz);
+                            if ((gx & 7) == 7 && gx + 1 < static_cast<int32_t>(kVoxelGridX)) mark_macro(glass_macro, gx + 1, gy, gz);
+                            if ((gy & 7) == 0 && gy > 0) mark_macro(glass_macro, gx, gy - 1, gz);
+                            if ((gy & 7) == 7 && gy + 1 < static_cast<int32_t>(kVoxelGridY)) mark_macro(glass_macro, gx, gy + 1, gz);
+                            if ((gz & 7) == 0 && gz > 0) mark_macro(glass_macro, gx, gy, gz - 1);
+                            if ((gz & 7) == 7 && gz + 1 < static_cast<int32_t>(kVoxelGridZ)) mark_macro(glass_macro, gx, gy, gz + 1);
                         }
                     }
                 }
+            };
+
+            if (scene->sections.size() >= 64u) {
+                constexpr size_t kBuckets = 8u;
+                std::vector<const SectionRtEntry*> sec_buckets[kBuckets];
+                const size_t approx = (scene->sections.size() / kBuckets) + 8u;
+                for (size_t b = 0; b < kBuckets; ++b) {
+                    sec_buckets[b].reserve(approx);
+                }
+                for (const auto& kv : scene->sections) {
+                    sec_buckets[static_cast<uint32_t>(kv.second.sec_z) & 7u].push_back(&kv.second);
+                }
+                VoxelBucketAccum accums[kBuckets];
+                VoxelBucketAccum* accums_ptr = accums;
+                std::vector<const SectionRtEntry*>* buckets_ptr = sec_buckets;
+                dispatch_apply(kBuckets, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t b) {
+                    VoxelBucketAccum& acc = accums_ptr[b];
+                    for (const SectionRtEntry* sec_ptr : buckets_ptr[b]) {
+                        process_section(*sec_ptr, acc);
+                    }
+                });
+                for (size_t b = 0; b < kBuckets; ++b) {
+                    any_water |= accums[b].any_water;
+                    any_wide_water |= accums[b].any_wide_water;
+                    any_stained_glass |= accums[b].any_stained_glass;
+                    water_y_min = std::min(water_y_min, accums[b].water_y_min);
+                    water_y_max = std::max(water_y_max, accums[b].water_y_max);
+                    top_water_cells.insert(top_water_cells.end(), accums[b].top_water_cells.begin(), accums[b].top_water_cells.end());
+                    bottom_water_cells.insert(bottom_water_cells.end(), accums[b].bottom_water_cells.begin(), accums[b].bottom_water_cells.end());
+                }
+            } else {
+                VoxelBucketAccum single_acc;
+                for (const auto& kv : scene->sections) {
+                    process_section(kv.second, single_acc);
+                }
+                any_water = single_acc.any_water;
+                any_wide_water = single_acc.any_wide_water;
+                any_stained_glass = single_acc.any_stained_glass;
+                water_y_min = single_acc.water_y_min;
+                water_y_max = single_acc.water_y_max;
+                top_water_cells.swap(single_acc.top_water_cells);
+                bottom_water_cells.swap(single_acc.bottom_water_cells);
             }
 
             // Pack foliage canopy delta into top_hmap bits[12..15] while preserving bits[0..11] solid-only roof height
@@ -2056,6 +2611,28 @@ void sync_world_data_locked(
                     const uint32_t delta = std::clamp<uint32_t>(
                         (static_cast<uint32_t>(l_top - solid_top) + 1u) >> 1u, 1u, 15u);
                     top_hmap[col] = static_cast<uint16_t>(solid_top | (delta << 12u));
+                }
+            }
+
+            // Stamp authoritative loaded-chunk heightmaps so missing SectionCompiler chunks never create sky holes
+            for (const auto& hkv : scene->chunk_heightmaps) {
+                const int32_t base_gx = hkv.first.x * 16 - v_ox;
+                const int32_t base_gz = hkv.first.z * 16 - v_oz;
+                if (base_gx + 15 < 0 || base_gx >= static_cast<int32_t>(kVoxelGridX) ||
+                    base_gz + 15 < 0 || base_gz >= static_cast<int32_t>(kVoxelGridZ)) {
+                    continue;
+                }
+                const auto& arr = hkv.second;
+                const int32_t lx0 = std::max<int32_t>(0, -base_gx);
+                const int32_t lx1 = std::min<int32_t>(15, static_cast<int32_t>(kVoxelGridX) - 1 - base_gx);
+                const int32_t lz0 = std::max<int32_t>(0, -base_gz);
+                const int32_t lz1 = std::min<int32_t>(15, static_cast<int32_t>(kVoxelGridZ) - 1 - base_gz);
+                for (int32_t lz = lz0; lz <= lz1; ++lz) {
+                    const uint32_t row_base = static_cast<uint32_t>(base_gz + lz) * kVoxelGridX;
+                    const uint32_t src_off = static_cast<uint32_t>(lz) * 16u;
+                    for (int32_t lx = lx0; lx <= lx1; ++lx) {
+                        top_hmap[row_base + static_cast<uint32_t>(base_gx + lx)] = arr[src_off + static_cast<uint32_t>(lx)];
+                    }
                 }
             }
 
@@ -2127,6 +2704,8 @@ void sync_world_data_locked(
             }
             scene->voxel_flags = vflags;
             scene->last_voxel_gen = scene->sections_generation;
+            scene->last_voxel_hmap_gen = scene->hmap_generation;
+            scene->immediate_section_dirty = false;
             scene->near_section_dirty = false;
             scene->last_voxel_rebuild_frame = cur_frame;
             }
@@ -2168,123 +2747,15 @@ void sync_world_data_locked(
             scene->dynamic_slot_last_frame[dslot] = cur_frame;
         }
 
-        // 2. 收集距離攝影機 192m 內最具影響力的自發光聚類寫入 UMA emissive_light_buf（攝影機相對座標，160~192m 平滑淡出）
-        if (scene->emissive_light_buf) {
-            constexpr float kMaxLightCamDist = 192.0f;
-            constexpr float kMaxLightCamDist2 = kMaxLightCamDist * kMaxLightCamDist;
-            constexpr float kFadeStartDist = 160.0f;
-            constexpr float kInvFadeSpan = 1.0f / (kMaxLightCamDist - kFadeStartDist);
-            struct ScoredLight {
-                float dx, dy, dz, power;
-                float r, g, b, radius;
-                float score;
-            };
-            // Rebuild flat world-space emissive cluster cache ONLY when section topology changes (eliminates 4096-entry map scan per frame!)
-            if (scene->emissive_cache_gen != scene->sections_generation) {
-                scene->cached_emissive_clusters.clear();
-                for (const auto& kv : scene->sections) {
-                    const auto& sec = kv.second;
-                    if (sec.emissive_clusters.empty()) continue;
-                    const float bx = static_cast<float>(sec.sec_x) * 16.0f;
-                    const float by = static_cast<float>(sec.sec_y) * 16.0f;
-                    const float bz = static_cast<float>(sec.sec_z) * 16.0f;
-                    for (const auto& c : sec.emissive_clusters) {
-                        scene->cached_emissive_clusters.push_back({
-                            bx + c.lx, by + c.ly, bz + c.lz,
-                            c.power, c.r, c.g, c.b, c.radius
-                        });
-                    }
-                }
-                scene->emissive_cache_gen = scene->sections_generation;
-            }
-            std::vector<ScoredLight> candidates;
-            candidates.reserve(std::min<size_t>(scene->cached_emissive_clusters.size() + scene->dynamic_lights.size(), 1024u));
-            for (const auto& c : scene->cached_emissive_clusters) {
-                const float dx = c.wx - cam_x;
-                const float dy = c.wy - cam_y;
-                const float dz = c.wz - cam_z;
-                const float dist2 = dx * dx + dy * dy + dz * dz;
-                if (dist2 <= kMaxLightCamDist2) {
-                    float cam_fade = 1.0f;
-                    if (dist2 > kFadeStartDist * kFadeStartDist) {
-                        const float cam_dist = std::sqrt(dist2);
-                        const float t = std::clamp((cam_dist - kFadeStartDist) * kInvFadeSpan, 0.0f, 1.0f);
-                        cam_fade = 1.0f - t * t * (3.0f - 2.0f * t);
-                    }
-                    if (cam_fade > 0.002f) {
-                        const float near_boost = (dist2 < 32.0f * 32.0f) ? 2.5f : 1.0f;
-                        const float p_weight = std::pow(std::min(std::max(c.power, 1.0f), 130.0f), 1.15f);
-                        const float score = (p_weight * near_boost * cam_fade) / (dist2 + 36.0f);
-                        candidates.push_back({dx, dy, dz, c.power, c.r * cam_fade, c.g * cam_fade, c.b * cam_fade, c.radius, score});
-                    }
-                }
-            }
-            for (const auto& dl : scene->dynamic_lights) {
-                float dx = dl.wx - cam_x;
-                float dy = dl.wy - cam_y;
-                float dz = dl.wz - cam_z;
-                const float raw_dist2 = dx * dx + dy * dy + dz * dz;
-                // 僅針對貼身手持光源（距離攝影機 < 1.2m）於陷入實心方塊時往攝影機方向微幅拉回 <= 0.35m，
-                // 絕不對遠處實體光源執行 dx*=0.5f 穿牆傳送！
-                if (raw_dist2 < 1.2f * 1.2f && raw_dist2 > 1e-4f && scene->voxel_grid_buf && !scene->sections.empty()) {
-                    const uint8_t* grid = static_cast<const uint8_t*>(scene->voxel_grid_buf.contents);
-                    const int32_t gx = static_cast<int32_t>(std::floor(dl.wx)) - scene->voxel_origin[0];
-                    const int32_t gy = static_cast<int32_t>(std::floor(dl.wy)) - scene->voxel_origin[1];
-                    const int32_t gz = static_cast<int32_t>(std::floor(dl.wz)) - scene->voxel_origin[2];
-                    if (gx >= 0 && gx < static_cast<int32_t>(kVoxelGridX) &&
-                        gy >= 0 && gy < static_cast<int32_t>(kVoxelGridY) &&
-                        gz >= 0 && gz < static_cast<int32_t>(kVoxelGridZ)) {
-                        const uint8_t v = grid[(static_cast<uint32_t>(gy) * kVoxelGridZ + static_cast<uint32_t>(gz)) * kVoxelGridX + static_cast<uint32_t>(gx)];
-                        const uint32_t tag = static_cast<uint32_t>(v >> 4u);
-                        const uint32_t sub = static_cast<uint32_t>(v & 0xFu);
-                        const bool is_solid = (v != 0u) && (
-                            (tag >= 1u && tag <= 7u && tag != 3u) ||
-                            tag == 12u ||
-                            tag == 15u ||
-                            (tag == 14u && sub >= 1u && sub <= 13u)
-                        );
-                        if (is_solid) {
-                            const float dlen = std::sqrt(raw_dist2);
-                            const float pull = std::min(0.35f, dlen * 0.5f);
-                            const float scale = (dlen - pull) / dlen;
-                            dx *= scale;
-                            dy *= scale;
-                            dz *= scale;
-                        }
-                    }
-                }
-                const float dist2 = dx * dx + dy * dy + dz * dz;
-                if (dist2 <= kMaxLightCamDist2) {
-                    float cam_fade = 1.0f;
-                    if (dist2 > kFadeStartDist * kFadeStartDist) {
-                        const float cam_dist = std::sqrt(dist2);
-                        const float t = std::clamp((cam_dist - kFadeStartDist) * kInvFadeSpan, 0.0f, 1.0f);
-                        cam_fade = 1.0f - t * t * (3.0f - 2.0f * t);
-                    }
-                    if (cam_fade > 0.002f) {
-                        const float score = (dl.power * 4.0f * cam_fade) / (dist2 + 4.0f);
-                        candidates.push_back({dx, dy, dz, dl.power, dl.r * cam_fade, dl.g * cam_fade, dl.b * cam_fade, dl.radius, score});
-                    }
-                }
-            }
-
-            const uint32_t emit_n = std::min<uint32_t>(kMaxEmissiveLights, static_cast<uint32_t>(candidates.size()));
-            if (emit_n > 0u) {
-                std::partial_sort(
-                    candidates.begin(),
-                    candidates.begin() + emit_n,
-                    candidates.end(),
-                    [](const ScoredLight& a, const ScoredLight& b) { return a.score > b.score; }
-                );
-            }
-            RtVec4* lbuf = static_cast<RtVec4*>(scene->emissive_light_buf.contents);
-            lbuf[0] = {static_cast<float>(emit_n), 0.0f, 0.0f, 0.0f};
-            for (uint32_t li = 0; li < emit_n; ++li) {
-                const auto& sl = candidates[li];
-                lbuf[1u + 2u * li] = {sl.dx, sl.dy, sl.dz, sl.power};
-                lbuf[2u + 2u * li] = {sl.r, sl.g, sl.b, sl.radius};
-            }
-            scene->active_emissive_light_count = emit_n;
+        // 2. 收集距離攝影機 240m 內最具影響力的自發光聚類寫入 UMA emissive_light_buf（攝影機相對座標，152~240m 平滑淡出）
+        const size_t total_lights = scene->cached_emissive_clusters.size() + scene->dynamic_lights.size();
+        const bool defer_to_view_reprioritize =
+            (total_lights > kMaxEmissiveLights) &&
+            (scene->last_reprioritize_frame > 0u) &&
+            (cur_frame > 0u) &&
+            (cur_frame <= scene->last_reprioritize_frame + 2u);
+        if (!defer_to_view_reprioritize) {
+            pack_emissive_lights_locked(scene, cam_x, cam_y, cam_z, nullptr, nullptr);
         }
 
         // 3. 更新互動式水面波紋緩衝（划船尾流與跳水漣漪，攝影機相對座標）
@@ -2299,15 +2770,41 @@ void sync_world_data_locked(
             }
         }
 
-        // 4. 更新生物與玩家即時定向包圍盒陰影緩衝（攝影機相對座標）
+        // 4. 更新生物與玩家即時定向包圍盒陰影緩衝（攝影機相對座標；超過 24 個時以可重用 scratch 選出最近 24 個）
         if (scene->entity_shadow_buf) {
-            const uint32_t en = std::min<uint32_t>(kMaxEntityShadowCasters, static_cast<uint32_t>(scene->entity_shadows.size()));
+            const size_t total_ent = scene->entity_shadows.size();
+            const uint32_t cap = std::min<uint32_t>(kMaxEntityShadowCasters, 24u);
+            const uint32_t en = std::min<uint32_t>(cap, static_cast<uint32_t>(total_ent));
             RtVec4* ebuf = static_cast<RtVec4*>(scene->entity_shadow_buf.contents);
             ebuf[0] = {static_cast<float>(en), 0.0f, 0.0f, 0.0f};
-            for (uint32_t ei = 0; ei < en; ++ei) {
-                const auto& es = scene->entity_shadows[ei];
-                ebuf[1u + 2u * ei] = {es.wx - cam_x, es.wy - cam_y, es.wz - cam_z, es.hx};
-                ebuf[2u + 2u * ei] = {es.hy, es.hz, es.yaw_rad, es.pitch_rad};
+            if (total_ent > en && en > 0u) {
+                auto& ent_scratch = scene->nearest_entity_scratch;
+                ent_scratch.resize(total_ent);
+                for (size_t i = 0; i < total_ent; ++i) {
+                    const auto& es = scene->entity_shadows[i];
+                    const float dx = es.wx - cam_x;
+                    const float dy = es.wy - cam_y;
+                    const float dz = es.wz - cam_z;
+                    ent_scratch[i] = {dx * dx + dy * dy + dz * dz, static_cast<uint32_t>(i)};
+                }
+                std::partial_sort(
+                    ent_scratch.begin(),
+                    ent_scratch.begin() + en,
+                    ent_scratch.end(),
+                    [](const MetalityRayTracingSceneImpl::ScoredEntity& a,
+                       const MetalityRayTracingSceneImpl::ScoredEntity& b) { return a.d2 < b.d2; }
+                );
+                for (uint32_t ei = 0; ei < en; ++ei) {
+                    const auto& es = scene->entity_shadows[ent_scratch[ei].idx];
+                    ebuf[1u + 2u * ei] = {es.wx - cam_x, es.wy - cam_y, es.wz - cam_z, es.hx};
+                    ebuf[2u + 2u * ei] = {es.hy, es.hz, es.yaw_rad, es.pitch_rad};
+                }
+            } else {
+                for (uint32_t ei = 0; ei < en; ++ei) {
+                    const auto& es = scene->entity_shadows[ei];
+                    ebuf[1u + 2u * ei] = {es.wx - cam_x, es.wy - cam_y, es.wz - cam_z, es.hx};
+                    ebuf[2u + 2u * ei] = {es.hy, es.hz, es.yaw_rad, es.pitch_rad};
+                }
             }
         }
 }
@@ -2382,7 +2879,7 @@ bool metality_rt_scene_rebuild_tlas(
         const bool topo_cadence_ready =
             (scene->sections.size() <= 32u) ||
             (cur_frame == 0u) ||
-            (cur_frame >= scene->last_tlas_topo_frame + 6u) ||
+            (cur_frame >= scene->last_tlas_topo_frame + 12u) ||
             (cur_frame < scene->last_tlas_topo_frame);
         const bool allow_topo_rebuild = force_initial_topo || topo_cadence_ready;
 
@@ -2395,7 +2892,33 @@ bool metality_rt_scene_rebuild_tlas(
         if (allow_topo_rebuild) {
             for (auto& kv : scene->sections) {
                 auto& sec = kv.second;
-                if (sec.blas_needs_build && sec.blas && sec.blas_desc) {
+                if (!sec.blas_needs_build || sec.quad_count == 0u || !sec.vertex_buffer) {
+                    continue;
+                }
+                if (!sec.blas || !sec.blas_desc) {
+                    MTLAccelerationStructureTriangleGeometryDescriptor* geo =
+                        [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
+                    geo.vertexBuffer = sec.vertex_buffer;
+                    geo.vertexFormat = MTLAttributeFormatFloat3;
+                    geo.vertexStride = sizeof(MTLPackedFloat3);
+                    geo.triangleCount = sec.triangle_count;
+                    geo.opaque = YES;
+
+                    MTLPrimitiveAccelerationStructureDescriptor* blas_desc =
+                        [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+                    blas_desc.geometryDescriptors = @[ geo ];
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+                    if (@available(macOS 26.0, *)) {
+                        blas_desc.usage = MTLAccelerationStructureUsagePreferFastIntersection;
+                    }
+#endif
+                    MTLAccelerationStructureSizes sizes =
+                        [scene->device accelerationStructureSizesWithDescriptor:blas_desc];
+                    sec.blas = [scene->device newAccelerationStructureWithSize:sizes.accelerationStructureSize];
+                    sec.blas_desc = blas_desc;
+                    sec.blas_scratch_size = std::max<NSUInteger>(256u, (sizes.buildScratchBufferSize + 255u) & ~255u);
+                }
+                if (sec.blas && sec.blas_desc) {
                     dirty_blas.push_back({&sec, total_blas_scratch});
                     total_blas_scratch += sec.blas_scratch_size;
                 }
@@ -2870,7 +3393,7 @@ RtSceneCustomBindResult query_rt_scene_state(MetalityRtSceneHandle scene) {
     res.voxel_origin[0] = scene->voxel_origin[0];
     res.voxel_origin[1] = scene->voxel_origin[1];
     res.voxel_origin[2] = scene->voxel_origin[2];
-    res.voxel_valid = (scene->voxel_grid_buf != nil) && !scene->sections.empty();
+    res.voxel_valid = (scene->voxel_grid_buf != nil) && (!scene->sections.empty() || !scene->chunk_heightmaps.empty());
     res.voxel_flags = res.voxel_valid ? (scene->voxel_flags != 0u ? scene->voxel_flags : 1u) : 0u;
     res.emissive_light_count = scene->active_emissive_light_count;
     return res;
@@ -2885,6 +3408,31 @@ id<MTLBuffer> get_rt_emissive_light_buffer(id<MTLDevice> dev, MetalityRtSceneHan
     std::lock_guard<std::mutex> lock(scene->sections_mutex);
     if (out_light_count) *out_light_count = scene->active_emissive_light_count;
     return scene->emissive_light_buf ? scene->emissive_light_buf : dummy;
+}
+
+void reprioritize_rt_emissive_lights_for_view(
+    MetalityRtSceneHandle scene,
+    const MetalityWorldFrameUniforms* frame_uniforms
+) {
+    if (!scene || !frame_uniforms) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(scene->sections_mutex);
+    if (!scene->emissive_light_buf) {
+        return;
+    }
+    if (scene->cached_emissive_clusters.size() + scene->dynamic_lights.size() <= kMaxEmissiveLights) {
+        return;
+    }
+    scene->last_reprioritize_frame = scene->dynamic_slot_last_frame[scene->active_dynamic_slot];
+    pack_emissive_lights_locked(
+        scene,
+        frame_uniforms->cam_world_pos[0],
+        frame_uniforms->cam_world_pos[1],
+        frame_uniforms->cam_world_pos[2],
+        frame_uniforms->view_rot,
+        frame_uniforms->proj
+    );
 }
 
 RtSceneCustomBindResult bind_rt_scene_for_custom_compute(
@@ -2926,7 +3474,7 @@ RtSceneCustomBindResult bind_rt_scene_for_custom_compute(
     res.voxel_origin[0] = scene->voxel_origin[0];
     res.voxel_origin[1] = scene->voxel_origin[1];
     res.voxel_origin[2] = scene->voxel_origin[2];
-    res.voxel_valid = (scene->voxel_grid_buf != nil) && !scene->sections.empty();
+    res.voxel_valid = (scene->voxel_grid_buf != nil) && (!scene->sections.empty() || !scene->chunk_heightmaps.empty());
     res.voxel_flags = res.voxel_valid ? (scene->voxel_flags != 0u ? scene->voxel_flags : 1u) : 0u;
     res.emissive_light_count = scene->active_emissive_light_count;
 
@@ -2984,6 +3532,46 @@ void bind_rt_scene_for_custom_fragment(
     [enc setFragmentBuffer:(scene->entity_shadow_buf ? scene->entity_shadow_buf : scene->fallback_zero_buf) offset:0 atIndex:entity_shadow_buf_slot];
 }
 
+bool bind_rt_scene_bvh_for_fragment(
+    id<MTLDevice> dev,
+    MetalityRtSceneHandle scene,
+    id<MTLRenderCommandEncoder> enc,
+    uint32_t tlas_buf_slot,
+    uint32_t meta_buf_slot,
+    uint32_t offsets_buf_slot
+) {
+    if (!dev || !enc) {
+        return false;
+    }
+    id<MTLBuffer> dummy = get_shared_dummy_buffer(dev);
+    if (!scene) {
+        [enc setFragmentAccelerationStructure:nil atBufferIndex:tlas_buf_slot];
+        [enc setFragmentBuffer:dummy offset:0 atIndex:meta_buf_slot];
+        [enc setFragmentBuffer:dummy offset:0 atIndex:offsets_buf_slot];
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(scene->sections_mutex);
+    if (!scene->fallback_zero_buf) {
+        scene->fallback_zero_buf = dummy;
+    }
+    const bool hw_active = scene->hardware_bvh && (scene->tlas != nil) && (scene->active_instance_count > 0u);
+    if (hw_active) {
+        [enc setFragmentAccelerationStructure:scene->tlas atBufferIndex:tlas_buf_slot];
+        [enc useResource:scene->tlas usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
+        if (!scene->residency_set_attached && !scene->active_blas_resources.empty()) {
+            [enc useResources:scene->active_blas_resources.data()
+                       count:scene->active_blas_resources.size()
+                       usage:MTLResourceUsageRead
+                      stages:MTLRenderStageFragment];
+        }
+    } else {
+        [enc setFragmentAccelerationStructure:nil atBufferIndex:tlas_buf_slot];
+    }
+    [enc setFragmentBuffer:(scene->meta_flat_buf ? scene->meta_flat_buf : scene->fallback_zero_buf) offset:0 atIndex:meta_buf_slot];
+    [enc setFragmentBuffer:(scene->instance_meta_offset_buf ? scene->instance_meta_offset_buf : scene->fallback_zero_buf) offset:0 atIndex:offsets_buf_slot];
+    return hw_active;
+}
+
 RasterShadowRenderResult render_raster_shadow_map(
     MetalityContext* ctx,
     MetalityRtSceneHandle scene,
@@ -3004,10 +3592,15 @@ RasterShadowRenderResult render_raster_shadow_map(
         const uint32_t res_px = std::clamp(cascade_resolution, 512u, 2048u);
         const uint32_t ccount = std::clamp(cascade_count, 1u, 3u);
         const uint32_t dslot = static_cast<uint32_t>(ctx->current_frame_id % kRtRingSlots);
+        scene->shadow_uniform_slot = dslot;
         scene->shadow_uniform_buf = scene->shadow_uniform_ring[dslot] ? scene->shadow_uniform_ring[dslot] : scene->fallback_zero_buf;
         res.shadow_uniform_buf = scene->shadow_uniform_buf;
 
-        const bool has_shadow_dim = (frame_uniforms->dimension_id != -1);
+        const bool sun_and_moon_below =
+            (frame_uniforms->dimension_id == 0) &&
+            (frame_uniforms->sun_world_dir[1] < -0.05f) &&
+            (frame_uniforms->moon_world_dir[1] <= 0.01f);
+        const bool has_shadow_dim = (frame_uniforms->dimension_id != -1) && !sun_and_moon_below;
         const bool has_geometry = !scene->sections.empty() && (scene->dusk_shadow_chunk_pso != nil);
         if (!has_shadow_dim || !has_geometry) {
             if (scene->shadow_uniform_buf) {
@@ -3031,7 +3624,7 @@ RasterShadowRenderResult render_raster_shadow_map(
                                       scene->dusk_shadow_res != res_px ||
                                       scene->dusk_shadow_atlas_tex.width != static_cast<NSUInteger>(res_px * ccount);
         if (need_atlas_alloc) {
-            MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth16Unorm
+            MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
                                                                                           width:res_px * ccount
                                                                                          height:res_px
                                                                                       mipmapped:NO];
@@ -3042,7 +3635,8 @@ RasterShadowRenderResult render_raster_shadow_map(
                 ? @"MetalityDuskShadowAtlas3x"
                 : ((ccount > 1u) ? @"MetalityDuskShadowAtlas2x" : @"MetalityDuskShadowAtlas1x");
             scene->dusk_shadow_res = res_px;
-            scene->c1_cache_valid = false;
+            scene->c0_cache_valid = false;
+    scene->c1_cache_valid = false;
             scene->c2_cache_valid = false;
         }
         res.shadow_atlas_tex = scene->dusk_shadow_atlas_tex;
@@ -3068,137 +3662,217 @@ RasterShadowRenderResult render_raster_shadow_map(
             lx = 0.0f; ly = 1.0f; lz = 0.0f;
         }
 
-        // Right-handed light orthonormal basis (right, up, to_light)
-        const float ref_y = (std::fabs(ly) < 0.96f) ? 1.0f : 0.0f;
-        const float ref_z = (std::fabs(ly) < 0.96f) ? 0.0f : 1.0f;
-        float rx = ref_y * lz - ref_z * ly;
-        float ry = ref_z * lx;
-        float rz = -ref_y * lx;
-        const float rlen = std::sqrt(rx * rx + ry * ry + rz * rz);
-        rx /= std::max(rlen, 1e-5f); ry /= std::max(rlen, 1e-5f); rz /= std::max(rlen, 1e-5f);
-        const float ux = ly * rz - lz * ry;
-        const float uy = lz * rx - lx * rz;
-        const float uz = lx * ry - ly * rx;
+        // Right-handed light orthonormal basis (right, up, to_light) in double precision for world-coordinate texel stability
+        const double dlx = static_cast<double>(lx);
+        const double dly = static_cast<double>(ly);
+        const double dlz = static_cast<double>(lz);
+        const double ref_y = (std::fabs(dly) < 0.96) ? 1.0 : 0.0;
+        const double ref_z = (std::fabs(dly) < 0.96) ? 0.0 : 1.0;
+        double drx = ref_y * dlz - ref_z * dly;
+        double dry = ref_z * dlx;
+        double drz = -ref_y * dlx;
+        const double rlen = std::sqrt(drx * drx + dry * dry + drz * drz);
+        drx /= std::max(rlen, 1e-12); dry /= std::max(rlen, 1e-12); drz /= std::max(rlen, 1e-12);
+        const double dux = dly * drz - dlz * dry;
+        const double duy = dlz * drx - dlx * drz;
+        const double duz = dlx * dry - dly * drx;
+        const float rx = static_cast<float>(drx), ry = static_cast<float>(dry), rz = static_cast<float>(drz);
+        const float ux = static_cast<float>(dux), uy = static_cast<float>(duy), uz = static_cast<float>(duz);
 
         const float cam_x = frame_uniforms->cam_world_pos[0];
         const float cam_y = frame_uniforms->cam_world_pos[1];
         const float cam_z = frame_uniforms->cam_world_pos[2];
-        const float cam_u = cam_x * rx + cam_y * ry + cam_z * rz;
-        const float cam_v = cam_x * ux + cam_y * uy + cam_z * uz;
+        const double dcam_x = static_cast<double>(cam_x);
+        const double dcam_y = static_cast<double>(cam_y);
+        const double dcam_z = static_cast<double>(cam_z);
+        if (!scene->shadow_anchor_valid ||
+            std::fabs(dcam_x - scene->shadow_anchor[0]) > 8.0 ||
+            std::fabs(dcam_y - scene->shadow_anchor[1]) > 8.0 ||
+            std::fabs(dcam_z - scene->shadow_anchor[2]) > 8.0) {
+            scene->shadow_anchor[0] = std::round(dcam_x);
+            scene->shadow_anchor[1] = std::round(dcam_y);
+            scene->shadow_anchor[2] = std::round(dcam_z);
+            scene->shadow_anchor_valid = true;
+        }
+        const double acam_x = dcam_x - scene->shadow_anchor[0];
+        const double acam_y = dcam_y - scene->shadow_anchor[1];
+        const double acam_z = dcam_z - scene->shadow_anchor[2];
+        const double cam_u = acam_x * drx + acam_y * dry + acam_z * drz;
+        const double cam_v = acam_x * dux + acam_y * duy + acam_z * duz;
 
-        // Tier-matched cascade half-extents:
-        // tier 0: 768px,  2 cascades (36m / 152m)
-        // tier 1: 1024px, 2 cascades (38m / 176m)
-        // tier 2: 1280px, 3 cascades (38m / 116m / 248m)
-        // tier 3: 1792px, 3 cascades (42m / 128m / 280m)
-        float c0_half_m = 38.0f;
-        float c1_half_m = 116.0f;
-        float c2_half_m = 248.0f;
-        if (ccount <= 2u) {
-            if (res_px <= 800u) {
-                c0_half_m = 36.0f;
-                c1_half_m = 152.0f;
-            } else {
-                c0_half_m = 38.0f;
-                c1_half_m = 176.0f;
-            }
+        // Tier-matched cascade half-extents (razor-crisp near cascade + balanced far cascades):
+        float c0_half_m = 24.0f;
+        float c1_half_m = 76.0f;
+        float c2_half_m = 196.0f;
+        if (ccount <= 1u) {
+            c0_half_m = 44.0f;
+            c1_half_m = 0.0f;
+            c2_half_m = 0.0f;
+        } else if (ccount == 2u) {
+            c0_half_m = 28.0f;
+            c1_half_m = 96.0f;
             c2_half_m = 0.0f;
         } else {
-            if (res_px <= 1400u) {
-                c0_half_m = 38.0f;
-                c1_half_m = 116.0f;
-                c2_half_m = 248.0f;
+            if (res_px >= 1900u) {
+                c0_half_m = 24.0f;
+                c1_half_m = 80.0f;
+                c2_half_m = 216.0f;
             } else {
-                c0_half_m = 42.0f;
-                c1_half_m = 128.0f;
-                c2_half_m = 280.0f;
+                c0_half_m = 24.0f;
+                c1_half_m = 76.0f;
+                c2_half_m = 196.0f;
             }
         }
-        constexpr float kC0ZHalfM = 160.0f;
-        constexpr float kC1ZHalfM = 240.0f;
-        constexpr float kC2ZHalfM = 320.0f;
+        constexpr float kC0ZHalfM = 140.0f;
+        constexpr float kC1ZHalfM = 220.0f;
+        constexpr float kC2ZHalfM = 300.0f;
 
-        auto build_cascade_rows = [&](float half_m, float z_half_m, RtVec4 out_rows[4], float* out_snap_u, float* out_snap_v) {
-            const float texel_w = (2.0f * half_m) / static_cast<float>(res_px);
-            const float snap_u = std::floor(cam_u / texel_w) * texel_w;
-            const float snap_v = std::floor(cam_v / texel_w) * texel_w;
-            const float inv_h = 1.0f / half_m;
+        auto build_cascade_rows = [&](float half_m, float z_half_m, RtVec4 out_rows[4], double* out_snap_u, double* out_snap_v) {
+            const double d_half_m = static_cast<double>(half_m);
+            const double texel_w = (2.0 * d_half_m) / static_cast<double>(res_px);
+            const double snap_u = std::floor(cam_u / texel_w) * texel_w;
+            const double snap_v = std::floor(cam_v / texel_w) * texel_w;
+            const double inv_h = 1.0 / d_half_m;
+            const float inv_hf = 1.0f / half_m;
             const float inv_zh = 1.0f / (2.0f * z_half_m);
-            out_rows[0] = {rx * inv_h, ry * inv_h, rz * inv_h, (cam_u - snap_u) * inv_h};
-            out_rows[1] = {ux * inv_h, uy * inv_h, uz * inv_h, (cam_v - snap_v) * inv_h};
+            out_rows[0] = {rx * inv_hf, ry * inv_hf, rz * inv_hf, static_cast<float>((cam_u - snap_u) * inv_h)};
+            out_rows[1] = {ux * inv_hf, uy * inv_hf, uz * inv_hf, static_cast<float>((cam_v - snap_v) * inv_h)};
             out_rows[2] = {-lx * inv_zh, -ly * inv_zh, -lz * inv_zh, 0.5f};
             out_rows[3] = {0.0f, 0.0f, 0.0f, 1.0f};
             if (out_snap_u) *out_snap_u = snap_u;
             if (out_snap_v) *out_snap_v = snap_v;
         };
 
+        const bool dim_changed = scene->c0_cache_valid && (scene->c0_cache_dim != frame_uniforms->dimension_id);
+        if (dim_changed) {
+            scene->c0_cache_valid = false;
+            scene->c1_cache_valid = false;
+            scene->c2_cache_valid = false;
+        }
+
+        const float sun_dot_c0 = lx * scene->c0_cache_light_dir[0] + ly * scene->c0_cache_light_dir[1] + lz * scene->c0_cache_light_dir[2];
+        const float c0dx = cam_x - scene->c0_cache_cam[0];
+        const float c0dy = cam_y - scene->c0_cache_cam[1];
+        const float c0dz = cam_z - scene->c0_cache_cam[2];
+        const float cam_move_sq_c0 = c0dx * c0dx + c0dy * c0dy + c0dz * c0dz;
+        const bool small_test_scene = (scene->sections.size() <= 32u);
+        const bool redraw_c0 =
+            need_atlas_alloc ||
+            !scene->c0_cache_valid ||
+            (ctx->current_frame_id < scene->c0_cache_frame) ||
+            (sun_dot_c0 < 0.999996f) ||
+            (cam_move_sq_c0 > 0.25f) ||
+            (scene->c0_sections_generation != scene->c0_cache_sections_gen);
+
         const float sun_dot_c1 = lx * scene->c1_cache_light_dir[0] + ly * scene->c1_cache_light_dir[1] + lz * scene->c1_cache_light_dir[2];
         const float cdx = cam_x - scene->c1_cache_cam[0];
         const float cdy = cam_y - scene->c1_cache_cam[1];
         const float cdz = cam_z - scene->c1_cache_cam[2];
         const float cam_move_sq = cdx * cdx + cdy * cdy + cdz * cdz;
-        const bool small_test_scene = (scene->sections.size() <= 32u);
         const bool redraw_c1 = (ccount > 1u) && (
+                               need_atlas_alloc ||
                                !scene->c1_cache_valid ||
                                (ctx->current_frame_id < scene->c1_cache_frame) ||
-                               ((ctx->current_frame_id % 6u) == 0u) ||
-                               ((ctx->current_frame_id - scene->c1_cache_frame) >= 6u) ||
-                               (sun_dot_c1 < 0.9999f) ||
-                               (cam_move_sq > 16.0f) ||
-                               (small_test_scene && scene->sections_generation != scene->c1_cache_sections_gen));
+                               (sun_dot_c1 < 0.999990f) ||
+                               (cam_move_sq > 9.0f) ||
+                               (scene->c1_sections_generation != scene->c1_cache_sections_gen &&
+                                (small_test_scene || (ctx->current_frame_id - scene->c1_cache_frame) >= 20u)));
 
         const float sun_dot_c2 = lx * scene->c2_cache_light_dir[0] + ly * scene->c2_cache_light_dir[1] + lz * scene->c2_cache_light_dir[2];
         const float c2dx = cam_x - scene->c2_cache_cam[0];
         const float c2dy = cam_y - scene->c2_cache_cam[1];
         const float c2dz = cam_z - scene->c2_cache_cam[2];
         const float cam_move_sq_c2 = c2dx * c2dx + c2dy * c2dy + c2dz * c2dz;
-        const bool redraw_c2 = (ccount > 2u) && (
+        const bool redraw_c2 = (ccount > 2u) && !redraw_c1 && (
+                               need_atlas_alloc ||
                                !scene->c2_cache_valid ||
                                (ctx->current_frame_id < scene->c2_cache_frame) ||
-                               ((ctx->current_frame_id % 12u) == 4u) ||
-                               ((ctx->current_frame_id - scene->c2_cache_frame) >= 12u) ||
-                               (sun_dot_c2 < 0.9998f) ||
-                               (cam_move_sq_c2 > 64.0f) ||
-                               (small_test_scene && scene->sections_generation != scene->c2_cache_sections_gen));
+                               (sun_dot_c2 < 0.999985f) ||
+                               (cam_move_sq_c2 > 16.0f) ||
+                               (scene->sections_generation != scene->c2_cache_sections_gen &&
+                                (small_test_scene || (ctx->current_frame_id - scene->c2_cache_frame) >= 24u)));
 
         DuskShadowUniforms su{};
-        build_cascade_rows(c0_half_m, kC0ZHalfM, su.c0_rows, nullptr, nullptr);
+        if (redraw_c0) {
+            double c0_su = 0.0, c0_sv = 0.0;
+            build_cascade_rows(c0_half_m, kC0ZHalfM, su.c0_rows, &c0_su, &c0_sv);
+            scene->c0_cache_light_dir[0] = lx; scene->c0_cache_light_dir[1] = ly; scene->c0_cache_light_dir[2] = lz;
+            scene->c0_cache_r[0] = rx; scene->c0_cache_r[1] = ry; scene->c0_cache_r[2] = rz;
+            scene->c0_cache_u[0] = ux; scene->c0_cache_u[1] = uy; scene->c0_cache_u[2] = uz;
+            scene->c0_cache_cam[0] = cam_x; scene->c0_cache_cam[1] = cam_y; scene->c0_cache_cam[2] = cam_z;
+            scene->c0_cache_anchor[0] = scene->shadow_anchor[0];
+            scene->c0_cache_anchor[1] = scene->shadow_anchor[1];
+            scene->c0_cache_anchor[2] = scene->shadow_anchor[2];
+            scene->c0_cache_snap_u = c0_su;
+            scene->c0_cache_snap_v = c0_sv;
+            scene->c0_cache_frame = ctx->current_frame_id;
+            scene->c0_cache_sections_gen = scene->c0_sections_generation;
+            scene->c0_cache_dim = frame_uniforms->dimension_id;
+            scene->c0_cache_valid = true;
+        } else {
+            const float inv_h0 = 1.0f / c0_half_m;
+            const double dinv_h0 = 1.0 / static_cast<double>(c0_half_m);
+            const float inv_zh0 = 1.0f / (2.0f * kC0ZHalfM);
+            const float crx = scene->c0_cache_r[0], cry = scene->c0_cache_r[1], crz = scene->c0_cache_r[2];
+            const float cux = scene->c0_cache_u[0], cuy = scene->c0_cache_u[1], cuz = scene->c0_cache_u[2];
+            const float clx = scene->c0_cache_light_dir[0], cly = scene->c0_cache_light_dir[1], clz = scene->c0_cache_light_dir[2];
+            const double ac0_x = dcam_x - scene->c0_cache_anchor[0];
+            const double ac0_y = dcam_y - scene->c0_cache_anchor[1];
+            const double ac0_z = dcam_z - scene->c0_cache_anchor[2];
+            const double cur_u_c0 = ac0_x * static_cast<double>(crx) + ac0_y * static_cast<double>(cry) + ac0_z * static_cast<double>(crz);
+            const double cur_v_c0 = ac0_x * static_cast<double>(cux) + ac0_y * static_cast<double>(cuy) + ac0_z * static_cast<double>(cuz);
+            const float delta_l = c0dx * clx + c0dy * cly + c0dz * clz;
+            su.c0_rows[0] = {crx * inv_h0, cry * inv_h0, crz * inv_h0, static_cast<float>((cur_u_c0 - scene->c0_cache_snap_u) * dinv_h0)};
+            su.c0_rows[1] = {cux * inv_h0, cuy * inv_h0, cuz * inv_h0, static_cast<float>((cur_v_c0 - scene->c0_cache_snap_v) * dinv_h0)};
+            su.c0_rows[2] = {-clx * inv_zh0, -cly * inv_zh0, -clz * inv_zh0, 0.5f - delta_l * inv_zh0};
+            su.c0_rows[3] = {0.0f, 0.0f, 0.0f, 1.0f};
+        }
         if (ccount > 1u) {
             if (redraw_c1) {
-                float c1_su = 0.0f, c1_sv = 0.0f;
+                double c1_su = 0.0, c1_sv = 0.0;
                 build_cascade_rows(c1_half_m, kC1ZHalfM, su.c1_rows, &c1_su, &c1_sv);
                 scene->c1_cache_light_dir[0] = lx; scene->c1_cache_light_dir[1] = ly; scene->c1_cache_light_dir[2] = lz;
                 scene->c1_cache_r[0] = rx; scene->c1_cache_r[1] = ry; scene->c1_cache_r[2] = rz;
                 scene->c1_cache_u[0] = ux; scene->c1_cache_u[1] = uy; scene->c1_cache_u[2] = uz;
                 scene->c1_cache_cam[0] = cam_x; scene->c1_cache_cam[1] = cam_y; scene->c1_cache_cam[2] = cam_z;
+                scene->c1_cache_anchor[0] = scene->shadow_anchor[0];
+                scene->c1_cache_anchor[1] = scene->shadow_anchor[1];
+                scene->c1_cache_anchor[2] = scene->shadow_anchor[2];
                 scene->c1_cache_snap_u = c1_su;
                 scene->c1_cache_snap_v = c1_sv;
                 scene->c1_cache_frame = ctx->current_frame_id;
-                scene->c1_cache_sections_gen = scene->sections_generation;
+                scene->c1_cache_sections_gen = scene->c1_sections_generation;
                 scene->c1_cache_valid = true;
             } else {
                 const float inv_h1 = 1.0f / c1_half_m;
+                const double dinv_h1 = 1.0 / static_cast<double>(c1_half_m);
                 const float inv_zh1 = 1.0f / (2.0f * kC1ZHalfM);
                 const float crx = scene->c1_cache_r[0], cry = scene->c1_cache_r[1], crz = scene->c1_cache_r[2];
                 const float cux = scene->c1_cache_u[0], cuy = scene->c1_cache_u[1], cuz = scene->c1_cache_u[2];
                 const float clx = scene->c1_cache_light_dir[0], cly = scene->c1_cache_light_dir[1], clz = scene->c1_cache_light_dir[2];
-                const float cur_u_c1 = cam_x * crx + cam_y * cry + cam_z * crz;
-                const float cur_v_c1 = cam_x * cux + cam_y * cuy + cam_z * cuz;
+                const double ac1_x = dcam_x - scene->c1_cache_anchor[0];
+                const double ac1_y = dcam_y - scene->c1_cache_anchor[1];
+                const double ac1_z = dcam_z - scene->c1_cache_anchor[2];
+                const double cur_u_c1 = ac1_x * static_cast<double>(crx) + ac1_y * static_cast<double>(cry) + ac1_z * static_cast<double>(crz);
+                const double cur_v_c1 = ac1_x * static_cast<double>(cux) + ac1_y * static_cast<double>(cuy) + ac1_z * static_cast<double>(cuz);
                 const float delta_l = cdx * clx + cdy * cly + cdz * clz;
-                su.c1_rows[0] = {crx * inv_h1, cry * inv_h1, crz * inv_h1, (cur_u_c1 - scene->c1_cache_snap_u) * inv_h1};
-                su.c1_rows[1] = {cux * inv_h1, cuy * inv_h1, cuz * inv_h1, (cur_v_c1 - scene->c1_cache_snap_v) * inv_h1};
+                su.c1_rows[0] = {crx * inv_h1, cry * inv_h1, crz * inv_h1, static_cast<float>((cur_u_c1 - scene->c1_cache_snap_u) * dinv_h1)};
+                su.c1_rows[1] = {cux * inv_h1, cuy * inv_h1, cuz * inv_h1, static_cast<float>((cur_v_c1 - scene->c1_cache_snap_v) * dinv_h1)};
                 su.c1_rows[2] = {-clx * inv_zh1, -cly * inv_zh1, -clz * inv_zh1, 0.5f - delta_l * inv_zh1};
                 su.c1_rows[3] = {0.0f, 0.0f, 0.0f, 1.0f};
             }
         }
         if (ccount > 2u) {
             if (redraw_c2) {
-                float c2_su = 0.0f, c2_sv = 0.0f;
+                double c2_su = 0.0, c2_sv = 0.0;
                 build_cascade_rows(c2_half_m, kC2ZHalfM, su.c2_rows, &c2_su, &c2_sv);
                 scene->c2_cache_light_dir[0] = lx; scene->c2_cache_light_dir[1] = ly; scene->c2_cache_light_dir[2] = lz;
                 scene->c2_cache_r[0] = rx; scene->c2_cache_r[1] = ry; scene->c2_cache_r[2] = rz;
                 scene->c2_cache_u[0] = ux; scene->c2_cache_u[1] = uy; scene->c2_cache_u[2] = uz;
                 scene->c2_cache_cam[0] = cam_x; scene->c2_cache_cam[1] = cam_y; scene->c2_cache_cam[2] = cam_z;
+                scene->c2_cache_anchor[0] = scene->shadow_anchor[0];
+                scene->c2_cache_anchor[1] = scene->shadow_anchor[1];
+                scene->c2_cache_anchor[2] = scene->shadow_anchor[2];
                 scene->c2_cache_snap_u = c2_su;
                 scene->c2_cache_snap_v = c2_sv;
                 scene->c2_cache_frame = ctx->current_frame_id;
@@ -3206,38 +3880,39 @@ RasterShadowRenderResult render_raster_shadow_map(
                 scene->c2_cache_valid = true;
             } else {
                 const float inv_h2 = 1.0f / c2_half_m;
+                const double dinv_h2 = 1.0 / static_cast<double>(c2_half_m);
                 const float inv_zh2 = 1.0f / (2.0f * kC2ZHalfM);
                 const float crx = scene->c2_cache_r[0], cry = scene->c2_cache_r[1], crz = scene->c2_cache_r[2];
                 const float cux = scene->c2_cache_u[0], cuy = scene->c2_cache_u[1], cuz = scene->c2_cache_u[2];
                 const float clx = scene->c2_cache_light_dir[0], cly = scene->c2_cache_light_dir[1], clz = scene->c2_cache_light_dir[2];
-                const float cur_u_c2 = cam_x * crx + cam_y * cry + cam_z * crz;
-                const float cur_v_c2 = cam_x * cux + cam_y * cuy + cam_z * cuz;
+                const double ac2_x = dcam_x - scene->c2_cache_anchor[0];
+                const double ac2_y = dcam_y - scene->c2_cache_anchor[1];
+                const double ac2_z = dcam_z - scene->c2_cache_anchor[2];
+                const double cur_u_c2 = ac2_x * static_cast<double>(crx) + ac2_y * static_cast<double>(cry) + ac2_z * static_cast<double>(crz);
+                const double cur_v_c2 = ac2_x * static_cast<double>(cux) + ac2_y * static_cast<double>(cuy) + ac2_z * static_cast<double>(cuz);
                 const float delta_l = c2dx * clx + c2dy * cly + c2dz * clz;
-                su.c2_rows[0] = {crx * inv_h2, cry * inv_h2, crz * inv_h2, (cur_u_c2 - scene->c2_cache_snap_u) * inv_h2};
-                su.c2_rows[1] = {cux * inv_h2, cuy * inv_h2, cuz * inv_h2, (cur_v_c2 - scene->c2_cache_snap_v) * inv_h2};
+                su.c2_rows[0] = {crx * inv_h2, cry * inv_h2, crz * inv_h2, static_cast<float>((cur_u_c2 - scene->c2_cache_snap_u) * dinv_h2)};
+                su.c2_rows[1] = {cux * inv_h2, cuy * inv_h2, cuz * inv_h2, static_cast<float>((cur_v_c2 - scene->c2_cache_snap_v) * dinv_h2)};
                 su.c2_rows[2] = {-clx * inv_zh2, -cly * inv_zh2, -clz * inv_zh2, 0.5f - delta_l * inv_zh2};
                 su.c2_rows[3] = {0.0f, 0.0f, 0.0f, 1.0f};
             }
         }
         su.cascade_params = {c0_half_m, (ccount > 1u) ? c1_half_m : 0.0f, 1.0f / static_cast<float>(res_px), static_cast<float>(ccount)};
         su.cascade_params2 = {(ccount > 2u) ? c2_half_m : 0.0f, kC0ZHalfM, kC1ZHalfM, kC2ZHalfM};
-        std::memcpy(scene->shadow_uniform_buf.contents, &su, sizeof(su));
+        std::memcpy(scene->shadow_uniform_buf.contents, &su, offsetof(DuskShadowUniforms, ent_rows));
+        std::memset(static_cast<uint8_t*>(scene->shadow_uniform_buf.contents) + offsetof(DuskShadowUniforms, ent_rows),
+                    0, sizeof(DuskShadowUniforms) - offsetof(DuskShadowUniforms, ent_rows));
 
-        // Extract camera forward vector from inv_view_rot (-column 2) for safe backward shadow culling
-        const float fdx = -frame_uniforms->inv_view_rot[8];
-        const float fdy = -frame_uniforms->inv_view_rot[9];
-        const float fdz = -frame_uniforms->inv_view_rot[10];
-        const float f_len = std::sqrt(fdx * fdx + fdy * fdy + fdz * fdz);
-        const bool have_cam_fwd = (f_len > 0.5f && f_len < 1.5f);
-        const float fwd_x = have_cam_fwd ? (fdx / f_len) : 0.0f;
-        const float fwd_y = have_cam_fwd ? (fdy / f_len) : 0.0f;
-        const float fwd_z = have_cam_fwd ? (fdz / f_len) : 0.0f;
-        const float l_dot_fwd = lx * fwd_x + ly * fwd_y + lz * fwd_z;
-
-        // In-place staggered atlas reuse: only clear entire atlas when all active cascades are being redrawn (or freshly allocated);
-        // otherwise Load existing C1/C2 tiles in-place and clear ONLY dirty tile(s) via 1-triangle scissor clear (zero C1/C2 blit + -12.8 MB VRAM!)
+        // In-place staggered atlas reuse: skip render encoder completely when all cascades are cached & valid!
+        const bool any_c0 = redraw_c0;
+        const bool any_c1 = (ccount > 1u && redraw_c1);
+        const bool any_c2 = (ccount > 2u && redraw_c2);
+        if (!any_c0 && !any_c1 && !any_c2) {
+            res.valid = true;
+            return res;
+        }
         const bool full_clear = need_atlas_alloc || !scene->dusk_shadow_clear_pso || !scene->dusk_shadow_clear_dss ||
-                                ((ccount <= 1u || redraw_c1) && (ccount <= 2u || redraw_c2));
+                                (any_c0 && (ccount <= 1u || any_c1) && (ccount <= 2u || any_c2));
 
         MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
         rpd.depthAttachment.texture = scene->dusk_shadow_atlas_tex;
@@ -3253,7 +3928,26 @@ RasterShadowRenderResult render_raster_shadow_map(
         [enc setFrontFacingWinding:MTLWindingCounterClockwise];
         [enc setDepthClipMode:MTLDepthClipModeClamp];
 
+        if (scene->shadow_section_list_gen != scene->sections_generation) {
+            scene->shadow_section_list.clear();
+            scene->shadow_section_list.reserve(scene->sections.size());
+            for (const auto& kv : scene->sections) {
+                const auto& sec = kv.second;
+                if (sec.quad_count == 0u || !sec.vertex_buffer) continue;
+                MetalityRayTracingSceneImpl::ShadowSectionEntry sse;
+                sse.sec_x = sec.sec_x;
+                sse.sec_y = sec.sec_y;
+                sse.sec_z = sec.sec_z;
+                sse.quad_count = sec.quad_count;
+                sse.vertex_buffer = sec.vertex_buffer;
+                scene->shadow_section_list.push_back(sse);
+            }
+            scene->shadow_section_list_gen = scene->sections_generation;
+        }
+
         const uint32_t entity_count = std::min<uint32_t>(kMaxEntityShadowCasters, static_cast<uint32_t>(scene->entity_shadows.size()));
+        const auto* shadow_secs = scene->shadow_section_list.data();
+        const size_t shadow_sec_cnt = scene->shadow_section_list.size();
 
         auto encode_cascade = [&](uint32_t cascade_idx, const RtVec4 rows[4], float half_m, float z_half_m, bool draw_entities) {
             const double vp_x = static_cast<double>(cascade_idx * res_px);
@@ -3271,7 +3965,7 @@ RasterShadowRenderResult render_raster_shadow_map(
             [enc setDepthStencilState:scene->dusk_shadow_dss];
             [enc setCullMode:MTLCullModeNone];
             [enc setRenderPipelineState:scene->dusk_shadow_chunk_pso];
-            [enc setDepthBias:1.8f slopeScale:2.4f clamp:0.0f];
+            [enc setDepthBias:5.0f slopeScale:1.35f clamp:0.00022f];
 
             // Upload cascade 4x4 matrix ONCE per cascade (instead of per-section 64B copy) & skip unused meta_buffer bind!
             DuskCascadeMatPush cm{};
@@ -3280,24 +3974,14 @@ RasterShadowRenderResult render_raster_shadow_map(
 
             const float cull_rad = half_m + 15.0f;
             const float z_cull_rad = z_half_m + 16.0f;
-            const float back_cull_d = (cascade_idx == 0u) ? -24.0f : ((cascade_idx == 1u) ? -48.0f : -1e6f);
-            for (const auto& kv : scene->sections) {
-                const auto& sec = kv.second;
-                if (sec.quad_count == 0u || !sec.vertex_buffer) {
-                    continue;
-                }
-                const float rx_off = static_cast<float>(sec.sec_x) * 16.0f - cam_x;
-                const float ry_off = static_cast<float>(sec.sec_y) * 16.0f - cam_y;
-                const float rz_off = static_cast<float>(sec.sec_z) * 16.0f - cam_z;
+            for (size_t si = 0; si < shadow_sec_cnt; ++si) {
+                const auto& sec = shadow_secs[si];
+                const float rx_off = static_cast<float>(static_cast<double>(sec.sec_x) * 16.0 - dcam_x);
+                const float ry_off = static_cast<float>(static_cast<double>(sec.sec_y) * 16.0 - dcam_y);
+                const float rz_off = static_cast<float>(static_cast<double>(sec.sec_z) * 16.0 - dcam_z);
                 const float cx_r = rx_off + 8.0f;
                 const float cy_r = ry_off + 8.0f;
                 const float cz_r = rz_off + 8.0f;
-                if (cascade_idx == 0u && have_cam_fwd && l_dot_fwd >= 0.05f) {
-                    const float c_fwd = cx_r * fwd_x + cy_r * fwd_y + cz_r * fwd_z;
-                    if (c_fwd < back_cull_d) {
-                        continue;
-                    }
-                }
                 const float su_c = cx_r * rx + cy_r * ry + cz_r * rz;
                 const float sv_c = cx_r * ux + cy_r * uy + cz_r * uz;
                 if (std::fabs(su_c) > cull_rad || std::fabs(sv_c) > cull_rad) {
@@ -3317,7 +4001,7 @@ RasterShadowRenderResult render_raster_shadow_map(
 
             if (draw_entities && entity_count > 0u && scene->dusk_shadow_entity_pso && scene->entity_shadow_buf) {
                 [enc setRenderPipelineState:scene->dusk_shadow_entity_pso];
-                [enc setDepthBias:4.5f slopeScale:2.5f clamp:0.0f];
+                [enc setDepthBias:5.0f slopeScale:1.35f clamp:0.00022f];
                 DuskEntityShadowPush ep{};
                 std::memcpy(ep.rows, rows, sizeof(ep.rows));
                 ep.params = {static_cast<float>(entity_count), 0.0f, 0.0f, 0.0f};
@@ -3327,15 +4011,370 @@ RasterShadowRenderResult render_raster_shadow_map(
             }
         };
 
-        encode_cascade(0u, su.c0_rows, c0_half_m, kC0ZHalfM, true);
-        if (ccount > 1u && redraw_c1) {
-            encode_cascade(1u, su.c1_rows, c1_half_m, kC1ZHalfM, true);
+        if (any_c0) {
+            encode_cascade(0u, su.c0_rows, c0_half_m, kC0ZHalfM, false);
         }
-        if (ccount > 2u && redraw_c2) {
+        if (any_c1) {
+            encode_cascade(1u, su.c1_rows, c1_half_m, kC1ZHalfM, false);
+        }
+        if (any_c2) {
             encode_cascade(2u, su.c2_rows, c2_half_m, kC2ZHalfM, false);
         }
         [enc endEncoding];
 
+        res.valid = true;
+        return res;
+    }
+}
+
+struct alignas(16) IrisShadowPush {
+    float shadow_view_proj[16];
+    RtVec4 sec_rel_origin;
+    float shadow_bias;
+    float pad0;
+    float pad1;
+    float pad2;
+};
+
+void encode_rt_scene_iris_shadow_map(
+    MetalityContext* ctx,
+    MetalityRtSceneHandle scene,
+    const MetalityIrisFrameUniforms* frame_u,
+    id<MTLTexture> shadowtex0,
+    id<MTLTexture> shadowtex1,
+    id<MTLTexture> shadowcolor0,
+    float shadow_bias
+) {
+    if (!ctx || !ctx->active_command_buffer || !shadowtex0 || !frame_u) {
+        return;
+    }
+    @autoreleasepool {
+        // Clear shadowcolor0 to opaque white (no stained-glass tint unless translucent blockers tint it)
+        if (shadowcolor0) {
+            MTLRenderPassDescriptor* crpd = [MTLRenderPassDescriptor renderPassDescriptor];
+            crpd.colorAttachments[0].texture = shadowcolor0;
+            crpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+            crpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+            crpd.colorAttachments[0].clearColor = MTLClearColorMake(1.0, 1.0, 1.0, 1.0);
+            [[ctx->active_command_buffer renderCommandEncoderWithDescriptor:crpd] endEncoding];
+        }
+
+        MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.depthAttachment.texture = shadowtex0;
+        rpd.depthAttachment.loadAction = MTLLoadActionClear;
+        rpd.depthAttachment.storeAction = MTLStoreActionStore;
+        rpd.depthAttachment.clearDepth = 1.0;
+
+        bool encoded_any = false;
+        if (scene && scene->iris_shadow_chunk_pso && scene->dusk_shadow_dss) {
+            std::lock_guard<std::mutex> lock(scene->sections_mutex);
+            if (!scene->sections.empty() && frame_u->int3[2] != -1) {
+                id<MTLRenderCommandEncoder> enc = [ctx->active_command_buffer renderCommandEncoderWithDescriptor:rpd];
+                if (enc) {
+                    enc.label = @"Metality_Iris_ShadowMap";
+                    const uint32_t res_px = static_cast<uint32_t>(shadowtex0.width);
+                    [enc setViewport:MTLViewport{0.0, 0.0, static_cast<double>(res_px), static_cast<double>(shadowtex0.height), 0.0, 1.0}];
+                    [enc setDepthClipMode:MTLDepthClipModeClamp];
+                    [enc setDepthStencilState:scene->dusk_shadow_dss];
+                    [enc setCullMode:MTLCullModeNone];
+                    [enc setRenderPipelineState:scene->iris_shadow_chunk_pso];
+                    [enc setDepthBias:1.6f slopeScale:2.2f clamp:0.0f];
+
+                    // Multiply column-major shadow_projection * shadow_model_view
+                    float svp[16];
+                    const float* A = frame_u->shadow_projection;
+                    const float* B = frame_u->shadow_model_view;
+                    for (int c = 0; c < 4; ++c) {
+                        for (int r = 0; r < 4; ++r) {
+                            svp[c * 4 + r] = A[0 * 4 + r] * B[c * 4 + 0]
+                                           + A[1 * 4 + r] * B[c * 4 + 1]
+                                           + A[2 * 4 + r] * B[c * 4 + 2]
+                                           + A[3 * 4 + r] * B[c * 4 + 3];
+                        }
+                    }
+
+                    IrisShadowPush push{};
+                    std::memcpy(&push.shadow_view_proj, svp, sizeof(svp));
+                    push.shadow_bias = std::clamp(shadow_bias, 0.0f, 0.99f);
+                    const float cam_x = frame_u->cam_pos_ftc[0];
+                    const float cam_y = frame_u->cam_pos_ftc[1];
+                    const float cam_z = frame_u->cam_pos_ftc[2];
+                    const float max_dist_sq = 260.0f * 260.0f;
+
+                    for (const auto& kv : scene->sections) {
+                        const auto& sec = kv.second;
+                        if (sec.quad_count == 0u || !sec.vertex_buffer) continue;
+                        const float rx = static_cast<float>(sec.sec_x) * 16.0f - cam_x;
+                        const float ry = static_cast<float>(sec.sec_y) * 16.0f - cam_y;
+                        const float rz = static_cast<float>(sec.sec_z) * 16.0f - cam_z;
+                        const float d2 = (rx + 8.0f) * (rx + 8.0f) + (ry + 8.0f) * (ry + 8.0f) + (rz + 8.0f) * (rz + 8.0f);
+                        if (d2 > max_dist_sq) continue;
+                        push.sec_rel_origin = {rx, ry, rz, 0.0f};
+                        [enc setVertexBuffer:sec.vertex_buffer offset:0 atIndex:0];
+                        [enc setVertexBytes:&push length:sizeof(push) atIndex:1];
+                        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:sec.quad_count * 6u];
+                    }
+                    [enc endEncoding];
+                    encoded_any = true;
+                }
+            }
+        }
+        if (!encoded_any) {
+            [[ctx->active_command_buffer renderCommandEncoderWithDescriptor:rpd] endEncoding];
+        }
+        if (shadowtex1 && shadowtex1 != shadowtex0 &&
+            shadowtex1.width == shadowtex0.width && shadowtex1.height == shadowtex0.height &&
+            shadowtex1.pixelFormat == shadowtex0.pixelFormat) {
+            id<MTLBlitCommandEncoder> blit = [ctx->active_command_buffer blitCommandEncoder];
+            [blit copyFromTexture:shadowtex0
+                      sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                       sourceSize:MTLSizeMake(shadowtex0.width, shadowtex0.height, 1)
+                        toTexture:shadowtex1
+                 destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+            [blit endEncoding];
+        }
+    }
+}
+
+EntityShadowRenderResult render_entity_shadow_map(
+    MetalityContext* ctx,
+    MetalityRtSceneHandle scene,
+    const MetalityWorldFrameUniforms* frame_uniforms,
+    uint32_t resolution,
+    bool preserve_terrain_cascades
+) {
+    EntityShadowRenderResult res{};
+    if (!ctx || !ctx->device || !ctx->active_command_buffer || !scene || !frame_uniforms) {
+        return res;
+    }
+    @autoreleasepool {
+        std::lock_guard<std::mutex> lock(scene->sections_mutex);
+        if (!scene->fallback_zero_buf) {
+            scene->fallback_zero_buf = get_shared_dummy_buffer(ctx->device);
+        }
+        if (!preserve_terrain_cascades) {
+            const uint32_t dslot = static_cast<uint32_t>(ctx->current_frame_id % kRtRingSlots);
+            scene->shadow_uniform_slot = dslot;
+            scene->shadow_uniform_buf = scene->shadow_uniform_ring[dslot] ? scene->shadow_uniform_ring[dslot] : scene->fallback_zero_buf;
+            if (scene->shadow_uniform_buf && scene->shadow_uniform_buf != scene->fallback_zero_buf && scene->shadow_uniform_buf.contents) {
+                std::memset(scene->shadow_uniform_buf.contents, 0, sizeof(DuskShadowUniforms));
+            }
+        }
+        if (!scene->shadow_uniform_buf || scene->shadow_uniform_buf == scene->fallback_zero_buf || !scene->shadow_uniform_buf.contents) {
+            return res;
+        }
+        auto* su_ptr = reinterpret_cast<DuskShadowUniforms*>(scene->shadow_uniform_buf.contents);
+        su_ptr->ent_params = {0.0f, 0.0f, 0.0f, 0.0f};
+
+        const bool sun_and_moon_below =
+            (frame_uniforms->dimension_id == 0) &&
+            (frame_uniforms->sun_world_dir[1] < -0.05f) &&
+            (frame_uniforms->moon_world_dir[1] <= 0.01f);
+        if (resolution == 0u ||
+            scene->entity_mesh_draws.empty() ||
+            frame_uniforms->dimension_id == -1 ||
+            sun_and_moon_below ||
+            !scene->entity_shadow_opaque_pso ||
+            !scene->dusk_shadow_dss) {
+            return res;
+        }
+
+        const uint32_t res_px = std::clamp(resolution, 512u, 2048u);
+        if (!scene->entity_shadow_tex || scene->entity_shadow_res != res_px) {
+            MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+                                                                                          width:res_px
+                                                                                         height:res_px
+                                                                                      mipmapped:NO];
+            td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+            td.storageMode = MTLStorageModePrivate;
+            scene->entity_shadow_tex = [ctx->device newTextureWithDescriptor:td];
+            scene->entity_shadow_tex.label = @"MetalityEntityShadowMap2048";
+            scene->entity_shadow_res = res_px;
+        }
+        if (!scene->entity_shadow_tex) {
+            return res;
+        }
+
+        float lx = -0.56f, ly = 0.34f, lz = -0.75f;
+        if (frame_uniforms->dimension_id != 1) {
+            const bool use_moon = (frame_uniforms->sun_world_dir[1] < -0.05f);
+            const float* src_dir = use_moon ? frame_uniforms->moon_world_dir : frame_uniforms->sun_world_dir;
+            lx = src_dir[0];
+            ly = std::max(0.10f, src_dir[1]);
+            lz = src_dir[2];
+        }
+        const float llen = std::sqrt(lx * lx + ly * ly + lz * lz);
+        if (llen > 1e-5f) {
+            lx /= llen; ly /= llen; lz /= llen;
+        } else {
+            lx = 0.0f; ly = 1.0f; lz = 0.0f;
+        }
+
+        const double dlx = static_cast<double>(lx);
+        const double dly = static_cast<double>(ly);
+        const double dlz = static_cast<double>(lz);
+        const double ref_y = (std::fabs(dly) < 0.96) ? 1.0 : 0.0;
+        const double ref_z = (std::fabs(dly) < 0.96) ? 0.0 : 1.0;
+        double drx = ref_y * dlz - ref_z * dly;
+        double dry = ref_z * dlx;
+        double drz = -ref_y * dlx;
+        const double rlen = std::sqrt(drx * drx + dry * dry + drz * drz);
+        drx /= std::max(rlen, 1e-12); dry /= std::max(rlen, 1e-12); drz /= std::max(rlen, 1e-12);
+        const double dux = dly * drz - dlz * dry;
+        const double duy = dlz * drx - dlx * drz;
+        const double duz = dlx * dry - dly * drx;
+        const float rx = static_cast<float>(drx), ry = static_cast<float>(dry), rz = static_cast<float>(drz);
+        const float ux = static_cast<float>(dux), uy = static_cast<float>(duy), uz = static_cast<float>(duz);
+
+        const double dcam_x = static_cast<double>(frame_uniforms->cam_world_pos[0]);
+        const double dcam_y = static_cast<double>(frame_uniforms->cam_world_pos[1]);
+        const double dcam_z = static_cast<double>(frame_uniforms->cam_world_pos[2]);
+        if (!scene->shadow_anchor_valid ||
+            std::fabs(dcam_x - scene->shadow_anchor[0]) > 8.0 ||
+            std::fabs(dcam_y - scene->shadow_anchor[1]) > 8.0 ||
+            std::fabs(dcam_z - scene->shadow_anchor[2]) > 8.0) {
+            scene->shadow_anchor[0] = std::round(dcam_x);
+            scene->shadow_anchor[1] = std::round(dcam_y);
+            scene->shadow_anchor[2] = std::round(dcam_z);
+            scene->shadow_anchor_valid = true;
+        }
+        const double acam_x = dcam_x - scene->shadow_anchor[0];
+        const double acam_y = dcam_y - scene->shadow_anchor[1];
+        const double acam_z = dcam_z - scene->shadow_anchor[2];
+        const double cam_u = acam_x * drx + acam_y * dry + acam_z * drz;
+        const double cam_v = acam_x * dux + acam_y * duy + acam_z * duz;
+
+        constexpr float kEntHalfM = 48.0f;
+        constexpr float kEntZHalfM = 128.0f;
+        const double texel_w = (2.0 * static_cast<double>(kEntHalfM)) / static_cast<double>(res_px);
+        const double snap_u = std::floor(cam_u / texel_w) * texel_w;
+        const double snap_v = std::floor(cam_v / texel_w) * texel_w;
+        const double inv_h = 1.0 / static_cast<double>(kEntHalfM);
+        const float inv_hf = 1.0f / kEntHalfM;
+        const float inv_zh = 1.0f / (2.0f * kEntZHalfM);
+
+        RtVec4 ent_rows[4];
+        ent_rows[0] = {rx * inv_hf, ry * inv_hf, rz * inv_hf, static_cast<float>((cam_u - snap_u) * inv_h)};
+        ent_rows[1] = {ux * inv_hf, uy * inv_hf, uz * inv_hf, static_cast<float>((cam_v - snap_v) * inv_h)};
+        ent_rows[2] = {-lx * inv_zh, -ly * inv_zh, -lz * inv_zh, 0.5f};
+        ent_rows[3] = {0.0f, 0.0f, 0.0f, 1.0f};
+
+        MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.depthAttachment.texture = scene->entity_shadow_tex;
+        rpd.depthAttachment.loadAction = MTLLoadActionClear;
+        rpd.depthAttachment.storeAction = MTLStoreActionStore;
+        rpd.depthAttachment.clearDepth = 1.0;
+
+        id<MTLRenderCommandEncoder> enc = [ctx->active_command_buffer renderCommandEncoderWithDescriptor:rpd];
+        if (!enc) {
+            return res;
+        }
+        enc.label = @"Metality_Entity_ShadowMap";
+        [enc setViewport:MTLViewport{0.0, 0.0, static_cast<double>(res_px), static_cast<double>(res_px), 0.0, 1.0}];
+        [enc setScissorRect:MTLScissorRect{0u, 0u, res_px, res_px}];
+        [enc setFrontFacingWinding:MTLWindingCounterClockwise];
+        [enc setDepthClipMode:MTLDepthClipModeClamp];
+        [enc setDepthStencilState:scene->dusk_shadow_dss];
+        [enc setCullMode:MTLCullModeNone];
+        [enc setDepthBias:2.2f slopeScale:1.4f clamp:0.00022f];
+
+        id<MTLRenderPipelineState> bound_pso = nil;
+        uint32_t encoded_draws = 0u;
+
+        EntityShadowDrawPushCpu push{};
+        std::memcpy(push.inv_view_rot, frame_uniforms->inv_view_rot, sizeof(push.inv_view_rot));
+        std::memcpy(push.ent_rows, ent_rows, sizeof(ent_rows));
+
+        for (const MetalityEntityMeshDraw& d : scene->entity_mesh_draws) {
+            if (d.index_count == 0u || d.instance_count == 0u || d.stride < 12u || (d.pos_offset + 12u) > d.stride) {
+                continue;
+            }
+            if ((d.vb0_offset & 3ull) != 0ull || (d.pos_offset & 3u) != 0u) {
+                continue;
+            }
+            id<MTLBuffer> vb0 = lookup_ctx_buffer(ctx, d.vb0_handle);
+            if (!vb0 || d.vb0_offset + d.stride > vb0.length) {
+                continue;
+            }
+            id<MTLBuffer> ib = nil;
+            MTLIndexType idx_type = MTLIndexTypeUInt32;
+            if (d.ib_handle != 0ull) {
+                ib = lookup_ctx_buffer(ctx, d.ib_handle);
+                const bool is_u16 = (d.flags & 1u) != 0u;
+                idx_type = is_u16 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32;
+                const NSUInteger idx_bytes = static_cast<NSUInteger>(d.index_count) * (is_u16 ? 2u : 4u);
+                if (!ib || d.ib_offset + idx_bytes > ib.length) {
+                    continue;
+                }
+            } else {
+                const NSUInteger need_verts = static_cast<NSUInteger>(std::max(0, d.base_vertex)) + static_cast<NSUInteger>(d.index_count);
+                if (d.vb0_offset + need_verts * static_cast<NSUInteger>(d.stride) > vb0.length) {
+                    continue;
+                }
+            }
+
+            const bool use_cutout =
+                (d.model_offset[3] > 0.0f) &&
+                (d.uv_offset != 0xFFFFFFFFu) &&
+                ((d.uv_offset & 3u) == 0u) &&
+                (d.uv_offset + 8u <= d.stride) &&
+                (d.tex0_handle != 0ull) &&
+                (scene->entity_shadow_cutout_pso != nil) &&
+                (scene->entity_shadow_sampler != nil);
+
+            id<MTLRenderPipelineState> want_pso = use_cutout ? scene->entity_shadow_cutout_pso : scene->entity_shadow_opaque_pso;
+            if (want_pso != bound_pso) {
+                [enc setRenderPipelineState:want_pso];
+                bound_pso = want_pso;
+            }
+
+            std::memcpy(push.model_view, d.model_view, sizeof(push.model_view));
+            std::memcpy(push.tex_mat, d.tex_mat, sizeof(push.tex_mat));
+            std::memcpy(&push.model_offset_alpha, d.model_offset, sizeof(push.model_offset_alpha));
+            push.layout_u[0] = d.stride;
+            push.layout_u[1] = d.pos_offset;
+            push.layout_u[2] = (d.uv_offset != 0xFFFFFFFFu && (d.uv_offset & 3u) == 0u && d.uv_offset + 8u <= d.stride)
+                ? d.uv_offset
+                : 0xFFFFFFFFu;
+            push.layout_u[3] = static_cast<uint32_t>(std::min<NSUInteger>(0xFFFFFFFFu, vb0.length - d.vb0_offset));
+
+            [enc setVertexBuffer:vb0 offset:d.vb0_offset atIndex:0];
+            [enc setVertexBytes:&push length:sizeof(push) atIndex:1];
+            if (use_cutout) {
+                id<MTLTexture> tex0 = lookup_ctx_texture(ctx, d.tex0_handle);
+                if (!tex0) tex0 = scene->entity_shadow_white_tex;
+                [enc setFragmentBytes:&push length:sizeof(push) atIndex:0];
+                [enc setFragmentTexture:tex0 atIndex:0];
+                [enc setFragmentSamplerState:scene->entity_shadow_sampler atIndex:0];
+            }
+
+            if (ib) {
+                [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                                indexCount:d.index_count
+                                 indexType:idx_type
+                               indexBuffer:ib
+                         indexBufferOffset:d.ib_offset
+                             instanceCount:d.instance_count
+                                baseVertex:d.base_vertex
+                              baseInstance:0];
+            } else {
+                [enc drawPrimitives:MTLPrimitiveTypeTriangle
+                        vertexStart:static_cast<NSUInteger>(std::max(0, d.base_vertex))
+                        vertexCount:d.index_count
+                      instanceCount:d.instance_count
+                       baseInstance:0];
+            }
+            ++encoded_draws;
+        }
+        [enc endEncoding];
+
+        if (encoded_draws == 0u) {
+            return res;
+        }
+
+        std::memcpy(su_ptr->ent_rows, ent_rows, sizeof(ent_rows));
+        su_ptr->ent_params = {kEntHalfM, kEntZHalfM, 1.0f / static_cast<float>(res_px), 1.0f};
+        res.entity_shadow_tex = scene->entity_shadow_tex;
         res.valid = true;
         return res;
     }

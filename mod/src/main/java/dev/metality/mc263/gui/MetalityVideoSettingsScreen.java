@@ -20,6 +20,7 @@ import dev.metality.mc263.gui.MetalityOptionRows.ToggleOptionRow;
 import dev.metality.mc263.renderpearl.MetalDeviceBackend;
 import dev.metality.mc263.shader.Mc263ShaderRuntime;
 import dev.metality.mc263.shader.Mc263ShaderRuntime.PackActionResult;
+import dev.metality.shader.ShaderPackCompatibility;
 import dev.metality.shader.ShaderPackScanner;
 import dev.metality.shader.ShaderPackScanner.DiscoveredPack;
 import java.nio.file.Path;
@@ -769,6 +770,10 @@ public final class MetalityVideoSettingsScreen extends Screen {
         }
         computeLayout();
         filterDiscoveredPacks();
+        String startupWarn = Mc263ShaderRuntime.consumeStartupCompatibilityWarning();
+        if (!startupWarn.isEmpty()) {
+            showBanner(true, startupWarn);
+        }
     }
 
     private void filterDiscoveredPacks() {
@@ -1163,17 +1168,22 @@ public final class MetalityVideoSettingsScreen extends Screen {
                 if (curY + rowH > innerY && curY < innerY + innerH) {
                     boolean selected = dp.id().equals(selectedPackId);
                     boolean activePack = samePackPath(dp.path(), activePath);
+                    boolean compatible = dp.compatible();
                     boolean hover = mouseX >= innerX && mouseX < innerX + innerW
                             && mouseY >= Math.max(innerY, curY) && mouseY < Math.min(innerY + innerH, curY + rowH);
                     int bg = selected ? MetalityUiTheme.ROW_SELECTED
                             : (hover ? MetalityUiTheme.ROW_HOVER : MetalityUiTheme.ROW_BG);
-                    int border = selected ? MetalityUiTheme.BORDER_ACCENT
-                            : (activePack ? MetalityUiTheme.SUCCESS_GREEN : MetalityUiTheme.BORDER_SUBTLE);
+                    int border = selected ? (compatible ? MetalityUiTheme.BORDER_ACCENT : MetalityUiTheme.DANGER_RED)
+                            : (!compatible ? MetalityUiTheme.DANGER_BG
+                            : (activePack ? MetalityUiTheme.SUCCESS_GREEN : MetalityUiTheme.BORDER_SUBTLE));
                     MetalityUiTheme.fillPanel(g, innerX, curY, innerW, rowH, bg, border);
 
                     int tx = innerX + 8;
                     if (activePack) {
                         g.fill(innerX + 2, curY + 4, innerX + 4, curY + rowH - 4, MetalityUiTheme.SUCCESS_GREEN);
+                        tx += 2;
+                    } else if (!compatible) {
+                        g.fill(innerX + 2, curY + 4, innerX + 4, curY + rowH - 4, MetalityUiTheme.DANGER_RED);
                         tx += 2;
                     }
 
@@ -1187,7 +1197,15 @@ public final class MetalityVideoSettingsScreen extends Screen {
                             aperture ? MetalityUiTheme.ACCENT_CYAN : MetalityUiTheme.MODIFIED_AMBER,
                             aperture ? MetalityUiTheme.ACCENT_CYAN : MetalityUiTheme.MODIFIED_AMBER);
 
-                    if (activePack) {
+                    if (!compatible) {
+                        String incTxt = Component.translatable("metality.shaders.badge.incompatible").getString();
+                        int incW = this.font.width(incTxt) + 10;
+                        if (rightCursor - incW - tx > 44) {
+                            rightCursor -= (incW + 4);
+                            MetalityUiTheme.drawBadge(g, this.font, incTxt, rightCursor, curY + 6,
+                                    MetalityUiTheme.DANGER_BG, MetalityUiTheme.DANGER_RED, MetalityUiTheme.DANGER_RED);
+                        }
+                    } else if (activePack) {
                         String actTxt = Component.translatable("metality.shaders.badge.active").getString();
                         int actW = this.font.width(actTxt) + 10;
                         if (rightCursor - actW - tx > 50) {
@@ -1198,8 +1216,9 @@ public final class MetalityVideoSettingsScreen extends Screen {
                     }
 
                     int nameMaxW = Math.max(30, rightCursor - tx - 6);
-                    MetalityUiTheme.drawEllipsized(g, this.font, dp.displayName(), tx, curY + 9, nameMaxW,
-                            activePack ? 0xFFFFFFFF : MetalityUiTheme.TEXT_PRIMARY, false);
+                    int nameColor = !compatible ? MetalityUiTheme.DANGER_RED
+                            : (activePack ? 0xFFFFFFFF : MetalityUiTheme.TEXT_PRIMARY);
+                    MetalityUiTheme.drawEllipsized(g, this.font, dp.displayName(), tx, curY + 9, nameMaxW, nameColor, false);
                 }
                 curY += rowH + 2;
             }
@@ -1239,7 +1258,8 @@ public final class MetalityVideoSettingsScreen extends Screen {
                 .flatMap(b -> b.publicEngine().shaders().activePackPath())
                 .orElse(null);
         boolean selectedIsActive = hasActive && selectedPack != null && samePackPath(selectedPack.path(), activePath);
-        boolean canPrimary = selectedPack != null || hasActive;
+        boolean selectedCompatible = selectedPack == null || selectedPack.compatible();
+        boolean canPrimary = (selectedPack != null && selectedCompatible) || (selectedPack == null && hasActive);
         Component primaryLabel = Component.translatable(
                 selectedIsActive ? "metality.shaders.reload" : "metality.shaders.apply_selected"
         );
@@ -1252,7 +1272,7 @@ public final class MetalityVideoSettingsScreen extends Screen {
                 hit(packSettingsRect, mouseX, mouseY), hasActive, hasActive);
         MetalityUiTheme.drawButton(g, this.font, primaryLabel,
                 packPrimaryActionRect[0], packPrimaryActionRect[1], packPrimaryActionRect[2], packPrimaryActionRect[3],
-                hit(packPrimaryActionRect, mouseX, mouseY), !selectedIsActive && selectedPack != null, canPrimary);
+                hit(packPrimaryActionRect, mouseX, mouseY) && canPrimary, !selectedIsActive && canPrimary && selectedPack != null, canPrimary);
     }
 
     private void renderInspector(GuiGraphicsExtractor g, OptionRow hoveredRow) {
@@ -1264,6 +1284,13 @@ public final class MetalityVideoSettingsScreen extends Screen {
 
         InspectorInfo info = hoveredRow != null ? hoveredRow.inspectorInfo() : null;
         if (info == null) {
+            if (activeTab == Tab.SHADERS) {
+                DiscoveredPack selectedPack = findSelectedPack();
+                if (selectedPack != null) {
+                    renderShaderPackInspector(g, selectedPack);
+                    return;
+                }
+            }
             Component title = activeTab.label();
             String overview = switch (activeTab) {
                 case GENERAL -> "調整視距、全螢幕與 Vertical Sync (DisplaySync)。所有原生視窗設定均套用 Apple Silicon Metal 呈現。";
@@ -1340,6 +1367,92 @@ public final class MetalityVideoSettingsScreen extends Screen {
             MetalityUiTheme.drawEllipsized(g, this.font,
                     Component.translatable("metality.common.right_click_reset").getString(),
                     ix, bottomY + 12, maxW, MetalityUiTheme.TEXT_MUTED, false);
+        }
+    }
+
+    private void renderShaderPackInspector(GuiGraphicsExtractor g, DiscoveredPack dp) {
+        ShaderPackCompatibility.Result compat = dp.compatibility();
+        boolean isCompatible = dp.compatible();
+        if (!wideInspector) {
+            String summary = dp.displayName() + " — " + (isCompatible
+                    ? Component.translatable("metality.shaders.badge.compatible").getString()
+                    : compat.detailMessage());
+            MetalityUiTheme.drawEllipsized(g, this.font, summary,
+                    inspectorX + 8, inspectorY + 12, inspectorW - 16,
+                    isCompatible ? MetalityUiTheme.TEXT_SECONDARY : MetalityUiTheme.DANGER_RED, false);
+            return;
+        }
+
+        int ix = inspectorX + 10;
+        int iy = inspectorY + 12;
+        int maxW = inspectorW - 20;
+
+        MetalityUiTheme.drawEllipsized(g, this.font, dp.displayName(), ix, iy, maxW,
+                isCompatible ? MetalityUiTheme.ACCENT_CYAN : MetalityUiTheme.DANGER_RED, false);
+        iy += 14;
+
+        String statusBadge = Component.translatable(
+                isCompatible ? "metality.shaders.badge.compatible" : "metality.shaders.badge.incompatible"
+        ).getString();
+        MetalityUiTheme.drawBadge(g, this.font, statusBadge, ix, iy,
+                isCompatible ? MetalityUiTheme.SUCCESS_BG : MetalityUiTheme.DANGER_BG,
+                isCompatible ? MetalityUiTheme.SUCCESS_GREEN : MetalityUiTheme.DANGER_RED,
+                isCompatible ? MetalityUiTheme.SUCCESS_GREEN : MetalityUiTheme.DANGER_RED);
+        iy += 18;
+
+        g.fill(ix, iy, inspectorX + inspectorW - 10, iy + 1, MetalityUiTheme.BORDER_SUBTLE);
+        iy += 7;
+
+        String fmtLabel = dp.format() == ShaderPackFormat.APERTURE_TS ? "Aperture RT" : "Iris / OptiFine";
+        MetalityUiTheme.drawEllipsized(g, this.font,
+                Component.translatable("metality.shaders.info.format").getString() + ": " + fmtLabel,
+                ix, iy, maxW, MetalityUiTheme.TEXT_SECONDARY, false);
+        iy += 12;
+
+        String packVer = dp.packVersion();
+        if (packVer != null && !packVer.isEmpty()) {
+            MetalityUiTheme.drawEllipsized(g, this.font,
+                    Component.translatable("metality.shaders.info.version").getString() + ": " + packVer,
+                    ix, iy, maxW, MetalityUiTheme.TEXT_SECONDARY, false);
+            iy += 12;
+        }
+
+        Integer abi = dp.shaderAbi();
+        if (abi != null) {
+            MetalityUiTheme.drawEllipsized(g, this.font,
+                    Component.translatable("metality.shaders.info.abi").getString() + ": v" + abi,
+                    ix, iy, maxW, isCompatible ? MetalityUiTheme.TEXT_SECONDARY : MetalityUiTheme.DANGER_RED, false);
+            iy += 12;
+        }
+
+        if (compat != null && (!compat.engineMinVersion().isEmpty() || !compat.engineMaxVersion().isEmpty())) {
+            String req = !compat.engineMinVersion().isEmpty() && !compat.engineMaxVersion().isEmpty()
+                    ? compat.engineMinVersion() + " ~ " + compat.engineMaxVersion()
+                    : (!compat.engineMinVersion().isEmpty() ? ">= " + compat.engineMinVersion() : "<= " + compat.engineMaxVersion());
+            MetalityUiTheme.drawEllipsized(g, this.font,
+                    Component.translatable("metality.shaders.info.engine_req").getString() + ": " + req,
+                    ix, iy, maxW, isCompatible ? MetalityUiTheme.TEXT_SECONDARY : MetalityUiTheme.DANGER_RED, false);
+            iy += 12;
+        }
+
+        String installedInfo = Component.translatable("metality.shaders.info.engine_installed").getString()
+                + ": " + ShaderPackCompatibility.engineVersion()
+                + " (ABI v" + ShaderPackCompatibility.currentShaderAbi() + ")";
+        MetalityUiTheme.drawEllipsized(g, this.font, installedInfo, ix, iy, maxW, MetalityUiTheme.TEXT_MUTED, false);
+        iy += 14;
+
+        g.fill(ix, iy, inspectorX + inspectorW - 10, iy + 1, MetalityUiTheme.BORDER_SUBTLE);
+        iy += 7;
+
+        String bodyText = !isCompatible
+                ? compat.detailMessage()
+                : "雙擊光影包即可套用；拖曳 .zip 或資料夾至視窗即可匯入。";
+        int bodyColor = isCompatible ? MetalityUiTheme.TEXT_SECONDARY : MetalityUiTheme.DANGER_RED;
+        List<FormattedCharSequence> lines = this.font.split(Component.literal(bodyText), maxW);
+        for (FormattedCharSequence line : lines) {
+            if (iy + 11 > inspectorY + inspectorH - 8) break;
+            g.text(this.font, line, ix, iy, bodyColor, false);
+            iy += 11;
         }
     }
 
@@ -1499,6 +1612,10 @@ public final class MetalityVideoSettingsScreen extends Screen {
             }
             if (dp != null) {
                 MetalityUiTheme.playClick(this.minecraft);
+                if (!dp.compatible()) {
+                    showBanner(true, dp.compatibility().detailMessage());
+                    return true;
+                }
                 PackActionResult res = Mc263ShaderRuntime.applyShaderPackSelection(true, dp.path());
                 syncShaderConfigSnapshot();
                 refreshDiscoveredPacks();
@@ -1525,10 +1642,14 @@ public final class MetalityVideoSettingsScreen extends Screen {
                     lastClickedPackId = dp.id();
                     lastPackClickTimeMs = now;
                     if (isSecondClick) {
-                        PackActionResult res = Mc263ShaderRuntime.applyShaderPackSelection(true, dp.path());
-                        syncShaderConfigSnapshot();
-                        refreshDiscoveredPacks();
-                        showBanner(!res.success(), res.message());
+                        if (!dp.compatible()) {
+                            showBanner(true, dp.compatibility().detailMessage());
+                        } else {
+                            PackActionResult res = Mc263ShaderRuntime.applyShaderPackSelection(true, dp.path());
+                            syncShaderConfigSnapshot();
+                            refreshDiscoveredPacks();
+                            showBanner(!res.success(), res.message());
+                        }
                     }
                     return true;
                 }

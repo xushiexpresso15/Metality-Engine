@@ -223,6 +223,10 @@ public final class MetalDeviceBackend implements GpuDeviceBackend {
         }
     }
 
+    public int lastRenderPassDrawCount() {
+        return encoderBackend.lastSubmittedDrawCount();
+    }
+
     public void enqueueReadbackCallback(Runnable callback) {
         if (callback != null) {
             pendingReadbackCallbacks.offer(callback);

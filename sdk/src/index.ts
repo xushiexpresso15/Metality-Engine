@@ -5,6 +5,27 @@
  * 並針對 Apple Silicon (M1~M5) 原生擴充 TBDR Tile Memory、MetalFX 與硬體光追支援。
  */
 
+export const METALITY_SHADER_ABI_VERSION = 2;
+
+export type EngineCapability =
+  | "hardwareRayTracing"
+  | "metalfxTemporal"
+  | "metal4"
+  | "clusteredLights"
+  | "entityShadowMap"
+  | "edr"
+  | "specializationConstants";
+
+export interface PackManifest {
+  readonly id: string;
+  readonly name: string;
+  readonly version: string;
+  readonly shaderAbi: number;
+  readonly engineMinVersion: string;
+  readonly engineMaxVersion?: string;
+  readonly minecraftVersions?: string[];
+}
+
 export enum Format {
   RGBA8 = "RGBA8_UNORM",
   RGBA8_SRGB = "RGBA8_SRGB",
@@ -160,6 +181,10 @@ export interface DeviceEnvironment {
   readonly supportsHardwareRayTracing: boolean;
   readonly supportsMetalFXTemporal: boolean;
   readonly supportsMetal4: boolean;
+  readonly engineVersion: string;
+  readonly shaderAbiVersion: number;
+  readonly minSupportedShaderAbi: number;
+  readonly capabilities: Readonly<Record<EngineCapability, boolean>>;
 }
 
 /**
@@ -167,11 +192,15 @@ export interface DeviceEnvironment {
  */
 export interface PipelineConfig {
   readonly env: DeviceEnvironment;
+  readonly shaderAbiVersion: number;
+  readonly engineVersion: string;
+  hasCapability(cap: EngineCapability): boolean;
   readonly mainDepthTex: TextureHandle;
   readonly solidDepthTex: TextureHandle;
   readonly builtinMotionVectors: TextureHandle;
   readonly builtinSceneColor: TextureHandle;
   readonly builtinShadowMap: TextureHandle;
+  readonly builtinEntityShadowMap: TextureHandle;
 
   createTexture(name: string): TextureBuilder;
   forStage(stage: GeometryStage): ObjectShaderBuilder;

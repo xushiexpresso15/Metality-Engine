@@ -26,6 +26,7 @@ public final class HardwareRayTracingScene implements RayTracingService, AutoClo
     private final Set<SectionCoord> activeSections = ConcurrentHashMap.newKeySet();
     private final Arena stagingArena = Arena.ofShared();
     private final MemorySegment sceneArrayStaging = stagingArena.allocate(ValueLayout.JAVA_FLOAT, 256L * 8L);
+    private final MemorySegment chunkHmapStaging = stagingArena.allocate(ValueLayout.JAVA_SHORT, 256L);
     private volatile boolean closed = false;
 
     public HardwareRayTracingScene(MetalGpuDevice device, int maxSections, boolean forceVoxelFallback) {
@@ -102,6 +103,24 @@ public final class HardwareRayTracingScene implements RayTracingService, AutoClo
         device.ffm().rtSceneClearAll(nativeScene);
     }
 
+    public synchronized void setChunkHeightmap(int chunkX, int chunkZ, short[] packed256) {
+        if (closed) {
+            return;
+        }
+        if (packed256 == null || packed256.length < 256) {
+            device.ffm().rtSceneRemoveChunkHeightmap(nativeScene, chunkX, chunkZ);
+            return;
+        }
+        MemorySegment.copy(packed256, 0, chunkHmapStaging, ValueLayout.JAVA_SHORT, 0L, 256);
+        device.ffm().rtSceneSetChunkHeightmap(nativeScene, chunkX, chunkZ, chunkHmapStaging);
+    }
+
+    public synchronized void removeChunkHeightmap(int chunkX, int chunkZ) {
+        if (!closed) {
+            device.ffm().rtSceneRemoveChunkHeightmap(nativeScene, chunkX, chunkZ);
+        }
+    }
+
     public void setDynamicLights(float[] packedLights8f, int lightCount) {
         setSceneArray8f(packedLights8f, lightCount, 128, 0);
     }
@@ -112,6 +131,20 @@ public final class HardwareRayTracingScene implements RayTracingService, AutoClo
 
     public void setEntityShadows(float[] packedCasters8f, int casterCount) {
         setSceneArray8f(packedCasters8f, casterCount, 256, 2);
+    }
+
+    public synchronized void setEntityMeshDraws(MemorySegment packedDraws224b, int drawCount) {
+        if (closed) {
+            return;
+        }
+        int clamped = (packedDraws224b == null || packedDraws224b.address() == 0L || drawCount <= 0)
+                ? 0
+                : Math.min(drawCount, 512);
+        device.ffm().rtSceneSetEntityMeshDraws(
+                nativeScene,
+                clamped > 0 ? packedDraws224b : MemorySegment.NULL,
+                clamped
+        );
     }
 
     private synchronized void setSceneArray8f(float[] packedData8f, int rawCount, int maxItems, int kind) {

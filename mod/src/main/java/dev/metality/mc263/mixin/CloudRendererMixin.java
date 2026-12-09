@@ -2,6 +2,7 @@ package dev.metality.mc263.mixin;
 
 import com.mojang.renderpearl.api.commands.RenderPass;
 import com.mojang.renderpearl.api.pipeline.RenderPipeline;
+import dev.metality.mc263.shader.Mc263IrisBridge;
 import dev.metality.mc263.shader.Mc263ShaderRuntime;
 import net.minecraft.client.CloudStatus;
 import net.minecraft.client.renderer.CloudRenderer;
@@ -22,7 +23,7 @@ public abstract class CloudRendererMixin {
             cancellable = true
     )
     private void metality$suppressVanillaClouds(CloudStatus status, RenderPass pass, CallbackInfo ci) {
-        if (Mc263ShaderRuntime.isApertureWorldShaderActive()) {
+        if (Mc263ShaderRuntime.isApertureWorldShaderActive() || Mc263IrisBridge.shouldDisableVanillaClouds()) {
             ci.cancel();
         }
     }
@@ -33,7 +34,7 @@ public abstract class CloudRendererMixin {
             cancellable = true
     )
     private void metality$suppressVanillaCloudPass(RenderPass pass, RenderPipeline pipeline, CallbackInfo ci) {
-        if (Mc263ShaderRuntime.isApertureWorldShaderActive()) {
+        if (Mc263ShaderRuntime.isApertureWorldShaderActive() || Mc263IrisBridge.shouldDisableVanillaClouds()) {
             ci.cancel();
         }
     }

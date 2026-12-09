@@ -94,7 +94,9 @@ typedef enum MetalityPixelFormat {
     METALITY_FORMAT_R8_SINT = 12,
     METALITY_FORMAT_R32_SINT = 13,
     METALITY_FORMAT_RGBA32_FLOAT = 14,
-    METALITY_FORMAT_RGBA16_SINT = 15
+    METALITY_FORMAT_RGBA16_SINT = 15,
+    METALITY_FORMAT_RGBA8_SNORM = 16,
+    METALITY_FORMAT_RG8_UNORM = 17
 } MetalityPixelFormat;
 
 typedef enum MetalityUpscaleMode {
@@ -570,6 +572,24 @@ METALITY_API void metality_cmd_draw_indexed_indirect(
     uint64_t indirect_byte_offset,
     uint32_t draw_count
 );
+METALITY_API void metality_cmd_multi_draw_indexed_packed(
+    MetalityContext* ctx,
+    MetalityBufferHandle index_buf,
+    bool index_is_u16,
+    const int32_t* draw_params_triplets,
+    uint32_t draw_count,
+    uint32_t instance_count,
+    uint32_t base_instance
+);
+METALITY_API void metality_cmd_multi_draw_indexed_arrays(
+    MetalityContext* ctx,
+    MetalityBufferHandle index_buf,
+    bool index_is_u16,
+    const uint64_t* first_index_byte_offsets,
+    const int32_t* index_counts,
+    const int32_t* base_vertices,
+    uint32_t draw_count
+);
 METALITY_API void metality_cmd_end_render_pass(MetalityContext* ctx);
 METALITY_API void metality_cmd_clear_color_depth(
     MetalityContext* ctx,
@@ -870,6 +890,17 @@ METALITY_API void metality_rt_scene_remove_section(
     int32_t sec_z
 );
 METALITY_API void metality_rt_scene_clear_all(MetalityRtSceneHandle scene);
+METALITY_API void metality_rt_scene_set_chunk_heightmap(
+    MetalityRtSceneHandle scene,
+    int32_t chunk_x,
+    int32_t chunk_z,
+    const uint16_t* packed_hmap_256
+);
+METALITY_API void metality_rt_scene_remove_chunk_heightmap(
+    MetalityRtSceneHandle scene,
+    int32_t chunk_x,
+    int32_t chunk_z
+);
 METALITY_API void metality_rt_scene_set_dynamic_lights(
     MetalityRtSceneHandle scene,
     const float* lights_data_8f,
@@ -884,6 +915,33 @@ METALITY_API void metality_rt_scene_set_entity_shadows(
     MetalityRtSceneHandle scene,
     const float* casters_data_8f,
     uint32_t caster_count
+);
+
+typedef struct MetalityEntityMeshDraw {
+    float model_view[16];
+    float tex_mat[16];
+    float model_offset[4]; // xyz = ModelOffset, w = alpha_ref (<0 opaque, >0 cutout)
+    uint64_t vb0_handle;
+    uint64_t vb0_offset;
+    uint64_t ib_handle;    // 0 = non-indexed draw
+    uint64_t ib_offset;
+    uint64_t tex0_handle;  // 0 = opaque fallback
+    uint32_t index_count;  // or vertex_count when ib_handle == 0
+    int32_t base_vertex;   // or first_vertex when ib_handle == 0
+    uint32_t instance_count;
+    uint32_t stride;
+    uint32_t pos_offset;
+    uint32_t uv_offset;    // 0xFFFFFFFFu if no UV attribute
+    uint32_t flags;        // bit 0 = is_u16_index
+    uint32_t pad0;
+    uint32_t pad1;
+    uint32_t pad2;
+} MetalityEntityMeshDraw;
+
+METALITY_API void metality_rt_scene_set_entity_mesh_draws(
+    MetalityRtSceneHandle scene,
+    const MetalityEntityMeshDraw* draws,
+    uint32_t draw_count
 );
 METALITY_API bool metality_rt_scene_rebuild_tlas(
     MetalityContext* ctx,
@@ -1045,6 +1103,258 @@ METALITY_API bool metality_pack_execute(
     MetalityTextureHandle scene_depth,
     const MetalityWorldFrameUniforms* frame_uniforms
 );
+
+METALITY_API void metality_pack_set_translucent_layer(
+    MetalityContext* ctx,
+    MetalityPackHandle pack,
+    MetalityTextureHandle translucent_color,
+    MetalityTextureHandle translucent_depth
+);
+
+/* --- Phase 6: Native Metal Legacy Iris / OptiFine Multi-Pass Runtime --- */
+typedef struct MetalityIrisPackImpl* MetalityIrisPackHandle;
+
+typedef enum MetalityIrisStageKind {
+    METALITY_IRIS_STAGE_SHADOW = 0,
+    METALITY_IRIS_STAGE_GBUFFER = 1,
+    METALITY_IRIS_STAGE_DEFERRED = 2,
+    METALITY_IRIS_STAGE_COMPOSITE = 3,
+    METALITY_IRIS_STAGE_FINAL = 4
+} MetalityIrisStageKind;
+
+typedef enum MetalityIrisSamplerKind {
+    METALITY_IRIS_SAMP_COLORTEX = 0,
+    METALITY_IRIS_SAMP_DEPTHTEX = 1,
+    METALITY_IRIS_SAMP_SHADOWTEX = 2,
+    METALITY_IRIS_SAMP_SHADOWCOLOR = 3,
+    METALITY_IRIS_SAMP_NOISETEX = 4,
+    METALITY_IRIS_SAMP_GTEXTURE = 5,
+    METALITY_IRIS_SAMP_LIGHTMAP = 6,
+    METALITY_IRIS_SAMP_OVERLAY = 7,
+    METALITY_IRIS_SAMP_SPECULAR = 8,
+    METALITY_IRIS_SAMP_CUSTOM = 9
+} MetalityIrisSamplerKind;
+
+typedef struct MetalityIrisFrameUniforms {
+    float gbuffer_model_view[16];
+    float gbuffer_model_view_inv[16];
+    float gbuffer_projection[16];
+    float gbuffer_projection_inv[16];
+    float gbuffer_prev_model_view[16];
+    float gbuffer_prev_projection[16];
+    float shadow_model_view[16];
+    float shadow_model_view_inv[16];
+    float shadow_projection[16];
+    float shadow_projection_inv[16];
+    float gbuffer_mvp[16];
+    float reserved_mat0[16];
+    float cam_pos_ftc[4];
+    float prev_cam_pos_ft[4];
+    float sun_pos_sun_angle[4];
+    float moon_pos_shadow_angle[4];
+    float sh_light_pos_rain[4];
+    float up_pos_wetness[4];
+    float sky_col_aspect[4];
+    float fog_col_fog_start[4];
+    float fog_params[4];
+    float view_params[4];
+    float status_params[4];
+    float look_mood[4];
+    float eye_pos_cloud_h[4];
+    float rel_eye_center_d[4];
+    float cam_fract_rain_f[4];
+    float prev_cam_fract_thunder[4];
+    float lightning_bolt_pos[4];
+    float extra_float0[4];
+    int32_t int0[4];
+    int32_t int1[4];
+    int32_t int2[4];
+    int32_t int3[4];
+    int32_t cam_int[4];
+    int32_t prev_cam_int[4];
+    int32_t voxel_grid_info[4];
+    float custom_u[64 * 4];
+} MetalityIrisFrameUniforms;
+
+typedef struct MetalityIrisDrawUniforms {
+    float model_view[16];
+    float projection[16];
+    float model_view_projection[16];
+    float model_view_inv[16];
+    float projection_inv[16];
+    float texture_matrix0[16];
+    float texture_matrix1[16];
+    float entity_color[4];
+    float chunk_offset_alpha_ref[4];
+    int32_t draw_meta[4];
+    float color_modulator[4];
+} MetalityIrisDrawUniforms;
+
+typedef struct MetalityIrisSamplerBinding {
+    uint32_t slot;
+    uint32_t kind;
+    uint32_t index;
+    uint32_t flags;
+    const char* custom_name_utf8;
+} MetalityIrisSamplerBinding;
+
+METALITY_API MetalityIrisPackHandle metality_iris_pack_create(
+    MetalityContext* ctx,
+    uint32_t width,
+    uint32_t height,
+    uint32_t shadow_res,
+    float shadow_dist,
+    float shadow_bias,
+    float sun_path_rot
+);
+
+METALITY_API void metality_iris_pack_destroy(MetalityIrisPackHandle pack);
+
+METALITY_API void metality_iris_pack_configure_colortex(
+    MetalityIrisPackHandle pack,
+    uint32_t index,
+    MetalityPixelFormat format,
+    float scale_x,
+    float scale_y,
+    bool is_fixed_size,
+    bool clear_enabled,
+    const float clear_rgba[4],
+    bool mipmap_enabled,
+    bool needs_flip
+);
+
+METALITY_API bool metality_iris_pack_upload_custom_texture(
+    MetalityContext* ctx,
+    MetalityIrisPackHandle pack,
+    const char* name_utf8,
+    uint32_t width,
+    uint32_t height,
+    const void* rgba8_pixels,
+    bool repeat_wrap,
+    bool linear_filter
+);
+
+METALITY_API bool metality_iris_pack_register_pass(
+    MetalityContext* ctx,
+    MetalityIrisPackHandle pack,
+    uint32_t stage_kind,
+    const char* pass_name,
+    int32_t gbuffer_slot,
+    MetalityShaderHandle vs_lib,
+    MetalityShaderHandle fs_lib,
+    const int32_t* render_targets,
+    uint32_t rt_count,
+    const uint32_t* blend_modes,
+    uint32_t disabled_blend_mask,
+    float viewport_scale,
+    float alpha_test_ref,
+    const MetalityIrisSamplerBinding* samplers,
+    uint32_t sampler_count,
+    uint32_t flip_target_mask,
+    bool solid_hsr,
+    char* err_buf,
+    uint32_t err_buf_len
+);
+
+METALITY_API void metality_iris_pack_upload_block_id_grid(
+    MetalityContext* ctx,
+    MetalityIrisPackHandle pack,
+    int32_t origin_x,
+    int32_t origin_y,
+    int32_t origin_z,
+    const uint16_t* ids_256x128x256
+);
+
+METALITY_API bool metality_iris_pack_has_shadow_shader(
+    MetalityIrisPackHandle pack
+);
+
+METALITY_API bool metality_iris_shadow_begin_draw(
+    MetalityContext* ctx,
+    MetalityIrisPackHandle pack,
+    bool solid_hsr,
+    uint32_t cull_mode,
+    const MetalityIrisDrawUniforms* draw_u,
+    MetalityBufferHandle vb0_buf,
+    uint64_t vb0_off,
+    MetalityBufferHandle vb1_buf,
+    uint64_t vb1_off,
+    MetalityTextureHandle gtexture,
+    MetalitySamplerHandle gtex_samp,
+    MetalityTextureHandle lightmap,
+    MetalitySamplerHandle lm_samp
+);
+
+METALITY_API void metality_iris_shadow_snapshot_opaque(
+    MetalityContext* ctx,
+    MetalityIrisPackHandle pack
+);
+
+METALITY_API void metality_iris_shadow_end(
+    MetalityContext* ctx,
+    MetalityIrisPackHandle pack
+);
+
+METALITY_API bool metality_iris_frame_begin(
+    MetalityContext* ctx,
+    MetalityIrisPackHandle pack,
+    MetalityRtSceneHandle opt_rt_scene,
+    uint32_t screen_w,
+    uint32_t screen_h,
+    const MetalityIrisFrameUniforms* frame_u
+);
+
+METALITY_API bool metality_iris_gbuffer_begin_draw(
+    MetalityContext* ctx,
+    MetalityIrisPackHandle pack,
+    int32_t gbuffer_slot,
+    uint32_t depth_compare,
+    bool depth_write,
+    uint32_t cull_mode,
+    bool solid_hsr,
+    uint32_t draw_blend_mode,
+    const MetalityIrisDrawUniforms* draw_u,
+    MetalityBufferHandle vb0_buf,
+    uint64_t vb0_off,
+    MetalityBufferHandle vb1_buf,
+    uint64_t vb1_off,
+    MetalityTextureHandle gtexture,
+    MetalitySamplerHandle gtex_samp,
+    MetalityTextureHandle lightmap,
+    MetalitySamplerHandle lm_samp,
+    MetalityTextureHandle overlay_tex
+);
+
+METALITY_API bool metality_iris_execute_deferred(
+    MetalityContext* ctx,
+    MetalityIrisPackHandle pack
+);
+
+METALITY_API bool metality_iris_execute_composite_and_final(
+    MetalityContext* ctx,
+    MetalityIrisPackHandle pack,
+    MetalityTextureHandle inout_main_color,
+    MetalityTextureHandle opt_main_depth
+);
+
+typedef struct MetalityNativeFrameStats {
+    uint64_t last_presented_gpu_ns;
+    uint64_t total_begin_wait_ns;
+    uint64_t total_drawable_wait_ns;
+    uint64_t total_fence_wait_ns;
+    uint64_t total_command_buffers;
+    uint64_t total_presented_frames;
+    uint32_t cbs_in_last_frame;
+    uint32_t reserved_pad;
+} MetalityNativeFrameStats;
+
+METALITY_API void metality_poll_native_frame_stats(
+    const MetalityContext* ctx,
+    MetalityNativeFrameStats* out_stats
+);
+METALITY_API void metality_pack_set_pass_profile_enabled(bool enabled);
+METALITY_API void metality_pack_reset_pass_profile(void);
+METALITY_API void metality_pack_dump_pass_profile(const char* label);
 
 #ifdef __cplusplus
 }

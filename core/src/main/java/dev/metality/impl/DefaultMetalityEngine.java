@@ -17,6 +17,8 @@ import dev.metality.nativebridge.MetalityFFM;
 import dev.metality.raytracing.HardwareRayTracingScene;
 import dev.metality.shader.LiveShaderComposer;
 import dev.metality.shader.UnifiedShaderPackManager;
+import dev.metality.shader.legacy.IrisPropertiesAndOptionParser.IrisPackConfig;
+import dev.metality.shader.legacy.LegacyIrisRuntimePack;
 import dev.metality.terrain.MetalityTerrainRenderer;
 import java.lang.foreign.MemorySegment;
 
@@ -84,6 +86,22 @@ public final class DefaultMetalityEngine implements MetalityEngine, MetalityTele
 
     public LiveShaderComposer liveComposer() {
         return shaderManager.liveComposer();
+    }
+
+    public boolean isLegacyIrisRuntimeReady() {
+        return shaderManager.isLegacyIrisRuntimeReady();
+    }
+
+    public LegacyIrisRuntimePack activeLegacyPack() {
+        return shaderManager.activeLegacyPack();
+    }
+
+    public IrisPackConfig activeLegacyConfig() {
+        return shaderManager.activeLegacyConfig();
+    }
+
+    public void setWorldTranslucentLayer(MetalGpuTexture translucentColor, MetalGpuTexture translucentDepth) {
+        shaderManager.setTranslucentLayer(translucentColor, translucentDepth);
     }
 
     public boolean executeWorldShader(

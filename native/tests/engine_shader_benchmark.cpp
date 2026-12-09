@@ -1,5 +1,8 @@
 #include "metality/metality_c_api.h"
 
+extern "C" void metality_pack_reset_pass_profile();
+extern "C" void metality_pack_dump_pass_profile(const char* label);
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -1975,6 +1978,521 @@ int main(int argc, char** argv) {
         metality_texture_destroy(ctx, rd_ctex);
         metality_texture_destroy(ctx, rd_dtex);
         metality_rt_scene_destroy(rd12_rt);
+    }
+
+    // -------------------------------------------------------------------------
+    // Suite 13: Vanilla Minecraft RenderPearl / Metal Backend Hot Paths Benchmark
+    // -------------------------------------------------------------------------
+    std::printf("\n[Suite 13] Vanilla RenderPearl / Metal Backend Hot Paths (Batch Draw, Ring Staging, Full Frame):\n");
+    {
+        constexpr uint32_t kChunks = 1000u;
+        const char* vanilla_msl = R"(
+            #include <metal_stdlib>
+            using namespace metal;
+            struct VOut {
+                float4 pos [[position]];
+                float2 uv;
+                half4 tint;
+            };
+            vertex VOut vs_vanilla(
+                uint vid [[vertex_id]],
+                device const float4* verts [[buffer(0)]],
+                constant float4& u_tint [[buffer(1)]]
+            ) {
+                float4 p = verts[vid];
+                VOut o;
+                o.pos = float4(p.xy, p.z, 1.0);
+                o.uv = float2(p.w, fract(p.x * 2.0 + p.y * 2.0));
+                o.tint = half4(u_tint);
+                return o;
+            }
+            fragment half4 fs_vanilla(
+                VOut in [[stage_in]],
+                texture2d<half> atlas [[texture(0)]],
+                sampler samp [[sampler(0)]]
+            ) {
+                half4 c = atlas.sample(samp, in.uv) * in.tint;
+                return c;
+            }
+        )";
+        char err[512]{};
+        MetalityShaderHandle vlib = metality_compile_msl_library(ctx, "VanillaBench", vanilla_msl, true, err, sizeof(err));
+        BENCH_REQUIRE(vlib != 0, "Suite 13 MSL compile failed");
+
+        MetalityPipelineDesc p_solid_d{};
+        p_solid_d.shader_library = vlib;
+        p_solid_d.vertex_entry = "vs_vanilla";
+        p_solid_d.fragment_entry = "fs_vanilla";
+        p_solid_d.color_format = METALITY_FORMAT_RGBA8_UNORM;
+        p_solid_d.depth_format = METALITY_FORMAT_DEPTH32_FLOAT;
+        p_solid_d.blend_mode = METALITY_BLEND_OPAQUE;
+        p_solid_d.depth_compare = METALITY_DEPTH_LEQUAL;
+        p_solid_d.cull_mode = METALITY_CULL_NONE;
+        p_solid_d.depth_write_enabled = 1;
+        p_solid_d.color_write_mask = 0xF;
+        MetalityPsoHandle pso_solid = metality_pso_create(ctx, &p_solid_d, err, sizeof(err));
+        BENCH_REQUIRE(pso_solid != 0, "Suite 13 solid PSO failed");
+
+        MetalityPipelineDesc p_ui_d = p_solid_d;
+        p_ui_d.depth_format = static_cast<MetalityPixelFormat>(0);
+        p_ui_d.blend_mode = METALITY_BLEND_ALPHA;
+        p_ui_d.depth_compare = METALITY_DEPTH_ALWAYS;
+        p_ui_d.depth_write_enabled = 0;
+        MetalityPsoHandle pso_ui = metality_pso_create(ctx, &p_ui_d, err, sizeof(err));
+        BENCH_REQUIRE(pso_ui != 0, "Suite 13 UI PSO failed");
+
+        void* vb_cpu = nullptr;
+        uint64_t vb_gpu = 0;
+        MetalityBufferHandle vb = metality_buffer_alloc_shared(ctx, kChunks * 4u * 16u, true, &vb_cpu, &vb_gpu);
+        void* ib_cpu = nullptr;
+        uint64_t ib_gpu = 0;
+        MetalityBufferHandle ib = metality_buffer_alloc_shared(ctx, kChunks * 6u * sizeof(uint32_t), true, &ib_cpu, &ib_gpu);
+        BENCH_REQUIRE(vb != 0 && ib != 0 && vb_cpu && ib_cpu, "Suite 13 buffer alloc failed");
+
+        auto* vtx = static_cast<float*>(vb_cpu);
+        auto* idx = static_cast<uint32_t*>(ib_cpu);
+        std::vector<int32_t> draw_triplets(kChunks * 3u);
+        for (uint32_t c = 0; c < kChunks; ++c) {
+            const float gx = -0.95f + static_cast<float>(c % 32u) * (1.85f / 32.0f);
+            const float gy = -0.95f + static_cast<float>(c / 32u) * (1.85f / 32.0f);
+            const float sz = 0.045f;
+            const float z = 0.25f + 0.5f * (static_cast<float>(c % 16u) / 16.0f);
+            const size_t vb_base = static_cast<size_t>(c) * 16u;
+            vtx[vb_base +  0] = gx;      vtx[vb_base +  1] = gy;      vtx[vb_base +  2] = z; vtx[vb_base +  3] = 0.0f;
+            vtx[vb_base +  4] = gx + sz; vtx[vb_base +  5] = gy;      vtx[vb_base +  6] = z; vtx[vb_base +  7] = 1.0f;
+            vtx[vb_base +  8] = gx + sz; vtx[vb_base +  9] = gy + sz; vtx[vb_base + 10] = z; vtx[vb_base + 11] = 1.0f;
+            vtx[vb_base + 12] = gx;      vtx[vb_base + 13] = gy + sz; vtx[vb_base + 14] = z; vtx[vb_base + 15] = 0.0f;
+
+            const size_t ib_base = static_cast<size_t>(c) * 6u;
+            idx[ib_base + 0] = 0u; idx[ib_base + 1] = 1u; idx[ib_base + 2] = 2u;
+            idx[ib_base + 3] = 0u; idx[ib_base + 4] = 2u; idx[ib_base + 5] = 3u;
+
+            draw_triplets[c * 3u + 0u] = 6;
+            draw_triplets[c * 3u + 1u] = static_cast<int32_t>(ib_base);
+            draw_triplets[c * 3u + 2u] = static_cast<int32_t>(c * 4u);
+        }
+
+        MetalityTextureDesc atlas_td{256u, 256u, 1u, METALITY_FORMAT_RGBA8_UNORM,
+                                     METALITY_TEX_USAGE_RENDER_TARGET | METALITY_TEX_USAGE_SAMPLED};
+        MetalityTextureHandle atlas_tex = metality_texture_create(ctx, &atlas_td);
+        std::vector<uint32_t> atlas_init(256u * 256u, 0xFFE0E0E0u);
+        std::vector<uint32_t> sprite_patch(64u * 64u, 0xFF80C0FFu);
+        metality_texture_upload_region(ctx, atlas_tex, 0, 0, 0, 256u, 256u, atlas_init.data(), 256u * 4u);
+        MetalitySamplerDesc sd{0, 0, 1, 1};
+        MetalitySamplerHandle atlas_samp = metality_sampler_get_or_create(ctx, &sd);
+
+        const float u_tint[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        auto run_vanilla_case = [&](const char* label, uint32_t vw, uint32_t vh, int mode) {
+            // mode: 0 = 1000 per-draw, 1 = 1000 multiDrawPacked, 2 = 128x 64x64 ring-staged uploads + draw, 3 = Full vanilla frame
+            MetalityTextureDesc c_td{vw, vh, 1u, METALITY_FORMAT_RGBA8_UNORM,
+                                     METALITY_TEX_USAGE_RENDER_TARGET | METALITY_TEX_USAGE_SAMPLED};
+            MetalityTextureDesc d_td{vw, vh, 1u, METALITY_FORMAT_DEPTH32_FLOAT,
+                                     METALITY_TEX_USAGE_RENDER_TARGET};
+            MetalityTextureHandle vc = metality_texture_create(ctx, &c_td);
+            MetalityTextureHandle vd = metality_texture_create(ctx, &d_td);
+            BENCH_REQUIRE(vc != 0 && vd != 0, "Suite 13 target alloc failed");
+
+            auto encode_one = [&](uint32_t frame_i) {
+                const uint32_t atlas_updates = (mode == 2) ? 128u : (mode == 3 ? 32u : 0u);
+                for (uint32_t u = 0; u < atlas_updates; ++u) {
+                    const uint32_t sx = ((u + frame_i) & 3u) * 64u;
+                    const uint32_t sy = (((u + frame_i) >> 2u) & 3u) * 64u;
+                    metality_texture_upload_slice_region(
+                        ctx, atlas_tex, 0u, 0u, sx, sy, 64u, 64u, sprite_patch.data(), 64u * 4u);
+                }
+                MetalityRenderPassBeginInfo rp{};
+                rp.color_target = vc;
+                rp.depth_target = vd;
+                rp.clear_color[0] = 0.45f; rp.clear_color[1] = 0.65f; rp.clear_color[2] = 0.95f; rp.clear_color[3] = 1.0f;
+                rp.clear_depth = 1.0;
+                rp.should_clear_color = 1;
+                rp.should_clear_depth = 1;
+                rp.store_color = 1;
+                rp.store_depth = 0;
+                BENCH_REQUIRE(metality_cmd_begin_render_pass(ctx, &rp), "Suite 13 main pass failed");
+                metality_cmd_set_viewport(ctx, 0.0f, 0.0f, static_cast<float>(vw), static_cast<float>(vh), 0.0f, 1.0f);
+                metality_cmd_set_pso(ctx, pso_solid);
+                metality_cmd_bind_vertex_buffer(ctx, 0u, vb, 0ull);
+                metality_cmd_bind_uniform_bytes(ctx, 1u, u_tint, sizeof(u_tint));
+                metality_cmd_bind_texture(ctx, 0u, atlas_tex, atlas_samp);
+                if (mode == 0) {
+                    for (uint32_t c = 0; c < kChunks; ++c) {
+                        metality_cmd_draw_indexed_instanced(
+                            ctx, ib, static_cast<uint64_t>(c) * 6u * 4u, 6u, false, 1u, static_cast<int32_t>(c * 4u), 0u);
+                    }
+                } else if (mode == 1) {
+                    metality_cmd_multi_draw_indexed_packed(
+                        ctx, ib, false, draw_triplets.data(), kChunks, 1u, 0u);
+                } else if (mode == 2) {
+                    metality_cmd_draw_indexed_instanced(ctx, ib, 0ull, 6u, false, 1u, 0, 0u);
+                } else {
+                    metality_cmd_multi_draw_indexed_packed(
+                        ctx, ib, false, draw_triplets.data(), kChunks, 1u, 0u);
+                    for (uint32_t e = 0; e < 64u; ++e) {
+                        metality_cmd_draw_indexed_instanced(
+                            ctx, ib, static_cast<uint64_t>(e) * 6u * 4u, 6u, false, 1u, static_cast<int32_t>(e * 4u), 0u);
+                    }
+                }
+                metality_cmd_end_render_pass(ctx);
+
+                if (mode == 3) {
+                    MetalityRenderPassBeginInfo ui{};
+                    ui.color_target = vc;
+                    ui.should_clear_color = 0;
+                    ui.store_color = 1;
+                    BENCH_REQUIRE(metality_cmd_begin_render_pass(ctx, &ui), "Suite 13 UI pass failed");
+                    metality_cmd_set_viewport(ctx, 0.0f, 0.0f, static_cast<float>(vw), static_cast<float>(vh), 0.0f, 1.0f);
+                    metality_cmd_set_pso(ctx, pso_ui);
+                    metality_cmd_bind_vertex_buffer(ctx, 0u, vb, 0ull);
+                    metality_cmd_bind_uniform_bytes(ctx, 1u, u_tint, sizeof(u_tint));
+                    metality_cmd_bind_texture(ctx, 0u, atlas_tex, atlas_samp);
+                    metality_cmd_multi_draw_indexed_packed(ctx, ib, false, draw_triplets.data(), 16u, 1u, 0u);
+                    metality_cmd_end_render_pass(ctx);
+                }
+            };
+
+            for (uint32_t w_i = 0; w_i < 4u; ++w_i) {
+                const uint64_t fid = metality_begin_frame(ctx);
+                encode_one(w_i);
+                metality_end_frame(ctx, false);
+                BENCH_REQUIRE(metality_wait_frame_complete(ctx, fid, 10000), "Suite 13 warmup timeout");
+            }
+            const uint32_t kSeq = full_mode ? 20u : 12u;
+            std::vector<double> cpu_ms, hw_ms, sync_ms;
+            for (uint32_t it = 0; it < kSeq; ++it) {
+                const uint64_t fid = metality_begin_frame(ctx);
+                const auto t0 = Clock::now();
+                encode_one(it + 4u);
+                const auto t1 = Clock::now();
+                double cs = 0, sw = 0, hw = 0;
+                finish_and_measure_frame(ctx, fid, t0, t1, cs, sw, hw);
+                cpu_ms.push_back(cs);
+                sync_ms.push_back(sw);
+                hw_ms.push_back(hw > 0.0 ? hw : sw);
+            }
+            const uint32_t kPipe = full_mode ? 60u : 30u;
+            uint64_t last_fid = 0;
+            const auto p0 = Clock::now();
+            for (uint32_t it = 0; it < kPipe; ++it) {
+                last_fid = metality_begin_frame(ctx);
+                encode_one(it + 32u);
+                metality_end_frame(ctx, false);
+            }
+            BENCH_REQUIRE(metality_wait_frame_complete(ctx, last_fid, 10000), "Suite 13 pipe timeout");
+            const auto p1 = Clock::now();
+            const double pipe_ms = std::chrono::duration<double, std::milli>(p1 - p0).count() / kPipe;
+
+            ShaderScenarioResult sr{};
+            sr.category = "Vanilla-Eng";
+            sr.name = label;
+            sr.width = vw;
+            sr.height = vh;
+            sr.cpu_submit_ms = compute_stats(cpu_ms).avg;
+            sr.gpu_hw_ms = compute_stats(hw_ms);
+            sr.sync_wall_ms = compute_stats(sync_ms);
+            sr.pipelined_ms = pipe_ms;
+            sr.pipelined_fps = 1000.0 / std::max(pipe_ms, 0.01);
+            sr.mpix_per_sec = (static_cast<double>(vw) * vh / 1e6) * sr.pipelined_fps;
+            report.shader_results.push_back(sr);
+
+            std::printf("  [%-10s] %-38s | %4ux%-4u | CPU:%5.3fms | GPU:%5.3fms | Pipe:%6.1f FPS\n",
+                        sr.category.c_str(), sr.name.c_str(), vw, vh,
+                        sr.cpu_submit_ms, sr.gpu_hw_ms.avg, sr.pipelined_fps);
+
+            metality_texture_destroy(ctx, vc);
+            metality_texture_destroy(ctx, vd);
+        };
+
+        run_vanilla_case("1000-Chunk Per-DrawLoop", 1920u, 1080u, 0);
+        run_vanilla_case("1000-Chunk MultiDrawPacked", 1920u, 1080u, 1);
+        run_vanilla_case("RingStaged Atlas 128x64x64", 1920u, 1080u, 2);
+        run_vanilla_case("Vanilla Full-Frame 1080p", 1920u, 1080u, 3);
+        run_vanilla_case("Vanilla Full-Frame 3024x1842", 3024u, 1842u, 3);
+
+        // ---------------------------------------------------------------------
+        // Suite 12b: Real-World User Scenario (3200x1800 Retina + ULTRA + Full Game + Translucent + RD=12)
+        // ---------------------------------------------------------------------
+        std::printf("\n[Suite 12b] Real-World User Scenario (3200x1800 Retina, ULTRA, Full Game + Translucent + RD=12):\n");
+        {
+            constexpr uint32_t kRealW = 3200u;
+            constexpr uint32_t kRealH = 1800u;
+            const char* prof_env = std::getenv("METALITY_PROFILE_PASSES");
+            const bool prof_on = (prof_env != nullptr && std::strcmp(prof_env, "1") == 0);
+
+            MetalityRtSceneHandle real_rt = metality_rt_scene_create(ctx, 4096u, false);
+            BENCH_REQUIRE(real_rt != nullptr, "Failed to create Suite 12b RT scene");
+            for (int sy = 1; sy <= 5; ++sy) {
+                for (int sz = -12; sz <= 12; ++sz) {
+                    for (int sx = -12; sx <= 12; ++sx) {
+                        const bool is_wf = (((sx * 7 + sz * 13 + sy * 5) & 7) == 0);
+                        const auto& mo = is_wf ? wmout : rmout;
+                        BENCH_REQUIRE(metality_rt_scene_update_section_v2(
+                            ctx, real_rt, sx, sy, sz,
+                            is_wf ? w_sq.data() : r_sq.data(), mo.solid_quad_count,
+                            is_wf ? w_cq.data() : r_cq.data(), mo.cutout_quad_count,
+                            is_wf ? w_tq.data() : r_tq.data(), mo.translucent_quad_count),
+                            "Suite 12b section update failed");
+                    }
+                }
+            }
+            std::vector<float> real_lights(128u * 8u, 0.0f);
+            for (uint32_t li = 0u; li < 128u; ++li) {
+                const float ang = static_cast<float>(li) * 0.49f;
+                const float rad = 3.0f + static_cast<float>(li % 16u) * 2.2f;
+                real_lights[li * 8u + 0] = std::cos(ang) * rad;
+                real_lights[li * 8u + 1] = 46.5f + static_cast<float>((li * 3u) % 14u);
+                real_lights[li * 8u + 2] = -4.0f - std::abs(std::sin(ang) * rad);
+                real_lights[li * 8u + 3] = (li % 4u == 0u) ? 18.0f : 11.0f;
+                real_lights[li * 8u + 4] = (li % 3u == 0u) ? 1.00f : 0.45f;
+                real_lights[li * 8u + 5] = (li % 3u == 1u) ? 0.92f : 0.62f;
+                real_lights[li * 8u + 6] = (li % 3u == 2u) ? 1.00f : 0.28f;
+                real_lights[li * 8u + 7] = 0.45f;
+            }
+            metality_rt_scene_set_dynamic_lights(real_rt, real_lights.data(), 128u);
+            std::vector<float> real_entities(128u * 8u, 0.0f);
+            for (uint32_t ei = 0u; ei < 128u; ++ei) {
+                const float dist = 2.5f + static_cast<float>(ei) * 0.22f;
+                const float ang = static_cast<float>(ei) * 0.73f;
+                real_entities[ei * 8u + 0] = std::cos(ang) * dist;
+                real_entities[ei * 8u + 1] = 48.0f + ((ei & 1u) ? 0.6f : -0.4f);
+                real_entities[ei * 8u + 2] = 4.0f - std::abs(std::sin(ang)) * dist;
+                real_entities[ei * 8u + 3] = 0.30f;
+                real_entities[ei * 8u + 4] = 0.85f;
+                real_entities[ei * 8u + 5] = 0.28f;
+                real_entities[ei * 8u + 6] = ang;
+            }
+            metality_rt_scene_set_entity_shadows(real_rt, real_entities.data(), 128u);
+            metality_rt_scene_set_water_ripples(real_rt, scene_ripples.data(), 4u);
+            BENCH_REQUIRE(metality_rt_scene_rebuild_tlas(ctx, real_rt, 0.0f, 65.0f, 4.0f), "Suite 12b initial TLAS build failed");
+
+            std::vector<float> day_depth(static_cast<size_t>(kRealW) * kRealH, 0.0f);
+            std::vector<float> cave_depth(static_cast<size_t>(kRealW) * kRealH, 0.0f);
+            std::vector<float> tr_depth_data(static_cast<size_t>(kRealW) * kRealH, 0.0f);
+            for (uint32_t y = 0u; y < kRealH; ++y) {
+                const float ny = (static_cast<float>(y) + 0.5f) / static_cast<float>(kRealH) * 2.0f - 1.0f;
+                for (uint32_t x = 0u; x < kRealW; ++x) {
+                    const float nx = (static_cast<float>(x) + 0.5f) / static_cast<float>(kRealW) * 2.0f - 1.0f;
+                    const float radial = std::sqrt(nx * nx + ny * ny);
+                    const float ridge = 1.6f * std::sin(nx * 9.0f) * std::cos(ny * 7.0f)
+                                      + 0.7f * std::floor(std::sin((nx + ny) * 14.0f) * 2.0f);
+                    const float c_dist = std::clamp(22.0f - radial * 14.0f + ridge, 3.2f, 34.0f);
+                    cave_depth[static_cast<size_t>(y) * kRealW + x] = 0.05f / c_dist;
+                    if (y >= kRealH * 2u / 5u) {
+                        const float fy = static_cast<float>(y - kRealH * 2u / 5u) / static_cast<float>(kRealH * 3u / 5u);
+                        const float d_dist = std::clamp(88.0f - fy * 80.0f + ridge * 0.8f, 3.5f, 110.0f);
+                        day_depth[static_cast<size_t>(y) * kRealW + x] = 0.05f / d_dist;
+                    }
+                    // Realistic ~15% central window/water stained-glass coverage in front of scene depth
+                    if (std::fabs(nx) < 0.35f && std::fabs(ny) < 0.25f) {
+                        tr_depth_data[static_cast<size_t>(y) * kRealW + x] = 0.05f / 4.2f;
+                    }
+                }
+            }
+
+            const MetalityTextureDesc ctex_td{
+                kRealW, kRealH, 1, METALITY_FORMAT_RGBA8_UNORM,
+                METALITY_TEX_USAGE_RENDER_TARGET | METALITY_TEX_USAGE_SAMPLED | METALITY_TEX_USAGE_STORAGE_WRITE
+            };
+            const MetalityTextureDesc dtex_td{
+                kRealW, kRealH, 1, METALITY_FORMAT_DEPTH32_FLOAT,
+                METALITY_TEX_USAGE_RENDER_TARGET | METALITY_TEX_USAGE_SAMPLED
+            };
+            MetalityTextureHandle real_ctex = metality_texture_create(ctx, &ctex_td);
+            MetalityTextureHandle real_dtex_day = metality_texture_create(ctx, &dtex_td);
+            MetalityTextureHandle real_dtex_cave = metality_texture_create(ctx, &dtex_td);
+            MetalityTextureHandle tr_ctex = metality_texture_create(ctx, &ctex_td);
+            MetalityTextureHandle tr_dtex = metality_texture_create(ctx, &dtex_td);
+            BENCH_REQUIRE(real_ctex && real_dtex_day && real_dtex_cave && tr_ctex && tr_dtex, "Suite 12b textures failed");
+            metality_texture_upload_region(ctx, real_dtex_day, 0, 0, 0, kRealW, kRealH, day_depth.data(), kRealW * sizeof(float));
+            metality_texture_upload_region(ctx, real_dtex_cave, 0, 0, 0, kRealW, kRealH, cave_depth.data(), kRealW * sizeof(float));
+            metality_texture_upload_region(ctx, tr_dtex, 0, 0, 0, kRealW, kRealH, tr_depth_data.data(), kRealW * sizeof(float));
+
+            const MetalityWorldFrameUniforms u_ultra_day = make_profile_uniforms(3);
+            MetalityWorldFrameUniforms u_ultra_cave = make_profile_uniforms(3);
+            u_ultra_cave.cam_world_pos[1] = 48.0f;
+            u_ultra_cave.sun_world_dir[1] = -0.70f; u_ultra_cave.sun_world_dir[3] = 0.0f;
+            u_ultra_cave.sky_color[3] = 0.0f;
+
+            auto run_real_world = [&](const std::string& pack_dir, const std::string& label,
+                                      const MetalityWorldFrameUniforms& base_u, MetalityTextureHandle scene_dtex, bool use_tlas_rebuild) {
+                MetalityPackManifestSummary sum{};
+                char err[1024]{};
+                MetalityPackHandle pack = metality_pack_load_directory(
+                    ctx, pack_dir.c_str(), kRealW, kRealH, 1.0f, &sum, err, sizeof(err));
+                BENCH_REQUIRE(pack != nullptr, "Failed to load pack for Suite 12b");
+                metality_set_shader_render_scale(ctx, 1.0f);
+
+                auto encode_real_frame = [&](uint32_t frame_i, bool dirty_chunk) {
+                    if (dirty_chunk) {
+                        const bool alt = (frame_i & 1u) != 0u;
+                        const auto& mo = alt ? wmout : rmout;
+                        BENCH_REQUIRE(metality_rt_scene_update_section_v2(
+                            ctx, real_rt, 0, 3, -1,
+                            alt ? w_sq.data() : r_sq.data(), mo.solid_quad_count,
+                            alt ? w_cq.data() : r_cq.data(), mo.cutout_quad_count,
+                            alt ? w_tq.data() : r_tq.data(), mo.translucent_quad_count),
+                            "Suite 12b dirty chunk update failed");
+                    }
+                    MetalityWorldFrameUniforms fu = base_u;
+                    fu.cam_world_pos[0] = 0.12f * std::sin(static_cast<float>(frame_i) * 0.25f);
+                    fu.cam_world_pos[2] = 4.0f + 0.08f * std::cos(static_cast<float>(frame_i) * 0.20f);
+                    fu.cam_world_pos[3] = static_cast<float>(frame_i % 64u);
+                    fu.time_seconds += static_cast<float>(frame_i) * 0.016f;
+                    fill_perspective_reversed_z(1.22f, static_cast<float>(kRealW) / kRealH, 0.05f, fu.proj, fu.inv_proj);
+                    fill_identity(fu.view_rot);
+                    fill_identity(fu.inv_view_rot);
+                    std::memcpy(fu.inv_view_proj, fu.inv_proj, sizeof(fu.inv_view_proj));
+                    std::memcpy(fu.prev_view_proj, fu.proj, sizeof(fu.prev_view_proj));
+                    fu.width = kRealW;
+                    fu.height = kRealH;
+
+                    // 1) Vanilla opaque chunk terrain + entity draws (simulating RenderPearl terrain pass)
+                    {
+                        MetalityRenderPassBeginInfo rp{};
+                        rp.color_target = real_ctex;
+                        rp.depth_target = 0;
+                        rp.clear_color[0] = 0.34f; rp.clear_color[1] = 0.42f; rp.clear_color[2] = 0.48f; rp.clear_color[3] = 1.0f;
+                        rp.should_clear_color = 1;
+                        rp.store_color = 1;
+                        BENCH_REQUIRE(metality_cmd_begin_render_pass(ctx, &rp), "Suite 12b opaque pass failed");
+                        metality_cmd_set_viewport(ctx, 0.0f, 0.0f, static_cast<float>(kRealW), static_cast<float>(kRealH), 0.0f, 1.0f);
+                        metality_cmd_set_pso(ctx, pso_ui);
+                        metality_cmd_bind_vertex_buffer(ctx, 0u, vb, 0ull);
+                        metality_cmd_bind_uniform_bytes(ctx, 1u, u_tint, sizeof(u_tint));
+                        metality_cmd_bind_texture(ctx, 0u, atlas_tex, atlas_samp);
+                        metality_cmd_multi_draw_indexed_packed(ctx, ib, false, draw_triplets.data(), kChunks, 1u, 0u);
+                        for (uint32_t e = 0; e < 64u; ++e) {
+                            metality_cmd_draw_indexed_instanced(
+                                ctx, ib, static_cast<uint64_t>(e) * 6u * 4u, 6u, false, 1u, static_cast<int32_t>(e * 4u), 0u);
+                        }
+                        metality_cmd_end_render_pass(ctx);
+                    }
+                    // 2) Deferred offscreen translucent layer
+                    {
+                        MetalityRenderPassBeginInfo trp{};
+                        trp.color_target = tr_ctex;
+                        trp.clear_color[0] = 0.0f; trp.clear_color[1] = 0.0f; trp.clear_color[2] = 0.0f; trp.clear_color[3] = 0.0f;
+                        trp.should_clear_color = 1;
+                        trp.store_color = 1;
+                        BENCH_REQUIRE(metality_cmd_begin_render_pass(ctx, &trp), "Suite 12b translucent pass failed");
+                        metality_cmd_set_viewport(ctx, 0.0f, 0.0f, static_cast<float>(kRealW), static_cast<float>(kRealH), 0.0f, 1.0f);
+                        metality_cmd_set_pso(ctx, pso_ui);
+                        metality_cmd_bind_vertex_buffer(ctx, 0u, vb, 0ull);
+                        const float tr_tint[4] = {0.25f, 0.55f, 0.85f, 0.45f};
+                        metality_cmd_bind_uniform_bytes(ctx, 1u, tr_tint, sizeof(tr_tint));
+                        metality_cmd_bind_texture(ctx, 0u, atlas_tex, atlas_samp);
+                        metality_cmd_multi_draw_indexed_packed(ctx, ib, false, draw_triplets.data(), 32u, 1u, 0u);
+                        metality_cmd_end_render_pass(ctx);
+                    }
+
+                    // 3) Sync world + bind translucent layer + execute shader pack
+                    if (use_tlas_rebuild) {
+                        BENCH_REQUIRE(metality_rt_scene_rebuild_tlas(
+                            ctx, real_rt, fu.cam_world_pos[0], fu.cam_world_pos[1], fu.cam_world_pos[2]),
+                            "Suite 12b TLAS rebuild failed");
+                    } else {
+                        BENCH_REQUIRE(metality_rt_scene_sync_world_data(
+                            ctx, real_rt, fu.cam_world_pos[0], fu.cam_world_pos[1], fu.cam_world_pos[2]),
+                            "Suite 12b world sync failed");
+                    }
+                    metality_pack_set_translucent_layer(ctx, pack, tr_ctex, tr_dtex);
+                    BENCH_REQUIRE(metality_pack_execute(ctx, pack, real_rt, real_ctex, scene_dtex, &fu),
+                                  "Suite 12b pack execute failed");
+
+                    // 4) HUD / hotbar composite pass
+                    {
+                        MetalityRenderPassBeginInfo ui{};
+                        ui.color_target = real_ctex;
+                        ui.should_clear_color = 0;
+                        ui.store_color = 1;
+                        BENCH_REQUIRE(metality_cmd_begin_render_pass(ctx, &ui), "Suite 12b HUD pass failed");
+                        metality_cmd_set_viewport(ctx, 0.0f, 0.0f, static_cast<float>(kRealW), static_cast<float>(kRealH), 0.0f, 1.0f);
+                        metality_cmd_set_pso(ctx, pso_ui);
+                        metality_cmd_bind_vertex_buffer(ctx, 0u, vb, 0ull);
+                        metality_cmd_bind_uniform_bytes(ctx, 1u, u_tint, sizeof(u_tint));
+                        metality_cmd_bind_texture(ctx, 0u, atlas_tex, atlas_samp);
+                        metality_cmd_multi_draw_indexed_packed(ctx, ib, false, draw_triplets.data(), 16u, 1u, 0u);
+                        metality_cmd_end_render_pass(ctx);
+                    }
+                };
+
+                for (uint32_t wu = 0; wu < 4u; ++wu) {
+                    const uint64_t fid = metality_begin_frame(ctx);
+                    encode_real_frame(wu, false);
+                    metality_end_frame(ctx, false);
+                    BENCH_REQUIRE(metality_wait_frame_complete(ctx, fid, 15000), "Suite 12b warmup wait failed");
+                }
+
+                if (prof_on) {
+                    metality_pack_reset_pass_profile();
+                }
+                const uint32_t kSeq = prof_on ? 8u : (full_mode ? 14u : 8u);
+                std::vector<double> cpu_ms, hw_ms, sync_ms;
+                for (uint32_t it = 0; it < kSeq; ++it) {
+                    const uint64_t fid = metality_begin_frame(ctx);
+                    const auto t0 = Clock::now();
+                    encode_real_frame(it + 4u, true);
+                    const auto t1 = Clock::now();
+                    double cs = 0, sw = 0, hw = 0;
+                    finish_and_measure_frame(ctx, fid, t0, t1, cs, sw, hw);
+                    cpu_ms.push_back(cs);
+                    sync_ms.push_back(sw);
+                    hw_ms.push_back(hw > 0.0 ? hw : sw);
+                }
+                if (prof_on) {
+                    metality_pack_dump_pass_profile(label.c_str());
+                }
+
+                const uint32_t kPipe = prof_on ? 8u : (full_mode ? 20u : 12u);
+                uint64_t last_fid = 0;
+                const auto p0 = Clock::now();
+                for (uint32_t it = 0; it < kPipe; ++it) {
+                    last_fid = metality_begin_frame(ctx);
+                    encode_real_frame(it + 30u, true);
+                    metality_end_frame(ctx, false);
+                }
+                BENCH_REQUIRE(metality_wait_frame_complete(ctx, last_fid, 20000), "Suite 12b pipe wait failed");
+                const auto p1 = Clock::now();
+                const double pipe_ms = std::chrono::duration<double, std::milli>(p1 - p0).count() / kPipe;
+
+                ShaderScenarioResult sr{};
+                sr.category = "Real-3200U";
+                sr.name = label;
+                sr.width = kRealW;
+                sr.height = kRealH;
+                sr.cpu_submit_ms = compute_stats(cpu_ms).avg;
+                sr.gpu_hw_ms = compute_stats(hw_ms);
+                sr.sync_wall_ms = compute_stats(sync_ms);
+                sr.pipelined_ms = pipe_ms;
+                sr.pipelined_fps = 1000.0 / std::max(pipe_ms, 0.01);
+                sr.mpix_per_sec = (static_cast<double>(kRealW) * kRealH / 1e6) * sr.pipelined_fps;
+                sr.tbdr_saved_mb = static_cast<double>(sum.saved_dram_bytes_per_frame) / (1024.0 * 1024.0);
+                report.shader_results.push_back(sr);
+
+                std::printf("  [%-10s] %-38s | %4ux%-4u | CPU:%5.2fms | GPU:%5.2fms (p95=%5.2f) | Pipe:%6.1f FPS (%5.1f MPix/s)\n",
+                            sr.category.c_str(), sr.name.c_str(), kRealW, kRealH,
+                            sr.cpu_submit_ms, sr.gpu_hw_ms.avg, sr.gpu_hw_ms.p95,
+                            sr.pipelined_fps, sr.mpix_per_sec);
+
+                metality_pack_destroy(pack);
+            };
+
+            run_real_world(meteor_dusk_dir, "Dusk ULTRA 3200x1800 Day+Game", u_ultra_day, real_dtex_day, false);
+            run_real_world(meteor_dusk_dir, "Dusk ULTRA 3200x1800 Cave+Game", u_ultra_cave, real_dtex_cave, false);
+            run_real_world(meteor_zenith_dir, "Zenith ULTRA 3200x1800 Day+Game", u_ultra_day, real_dtex_day, true);
+            run_real_world(meteor_zenith_dir, "Zenith ULTRA 3200x1800 Cave+Game", u_ultra_cave, real_dtex_cave, true);
+
+            metality_texture_destroy(ctx, real_ctex);
+            metality_texture_destroy(ctx, real_dtex_day);
+            metality_texture_destroy(ctx, real_dtex_cave);
+            metality_texture_destroy(ctx, tr_ctex);
+            metality_texture_destroy(ctx, tr_dtex);
+            metality_rt_scene_destroy(real_rt);
+        }
+
+        metality_texture_destroy(ctx, atlas_tex);
+        metality_buffer_retire(ctx, vb);
+        metality_buffer_retire(ctx, ib);
     }
 
     metality_query_uma_pressure(ctx, &report.uma);

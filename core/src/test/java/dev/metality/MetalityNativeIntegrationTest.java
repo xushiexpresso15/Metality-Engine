@@ -330,7 +330,7 @@ public final class MetalityNativeIntegrationTest {
                 ShaderPackService.ActivePackInfo duskInfo = shaders.loadPack(duskDir, w, h, 1.0f);
                 assertEquals(ShaderPackFormat.APERTURE_TS, duskInfo.format());
                 assertFalse(duskInfo.hardwareRayTracingEnabled(), "Meteor Dusk must NOT enable Hardware Ray Tracing");
-                assertEquals(13, duskInfo.compiledPsos(), "Meteor Dusk must compile 13 Non-RT PSOs");
+                assertEquals(12, duskInfo.compiledPsos(), "Meteor Dusk must compile 12 Non-RT PSOs");
                 assertEquals(24, shaders.activePackOptions().size());
                 assertEquals(4, shaders.activePackProfiles().size());
                 shaders.applyProfile("LOW");

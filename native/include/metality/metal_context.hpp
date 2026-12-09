@@ -42,6 +42,10 @@ static_assert(sizeof(MetalitySpirvOptStats) == 16, "MetalitySpirvOptStats must s
 static_assert(sizeof(MetalityUmaPressureInfo) == 24, "MetalityUmaPressureInfo must stay 24 bytes for Java Panama FFM");
 static_assert(sizeof(MetalityComposerUniforms) == 272, "MetalityComposerUniforms must stay 272 bytes for Java Panama FFM");
 static_assert(sizeof(MetalityWorldFrameUniforms) == 608, "MetalityWorldFrameUniforms must stay 608 bytes for Java Panama FFM");
+static_assert(sizeof(MetalityIrisFrameUniforms) == 2192, "MetalityIrisFrameUniforms must stay 2192 bytes for Java Panama FFM");
+static_assert(sizeof(MetalityIrisDrawUniforms) == 512, "MetalityIrisDrawUniforms must stay 512 bytes for Java Panama FFM");
+static_assert(sizeof(MetalityIrisSamplerBinding) == 24, "MetalityIrisSamplerBinding must stay 24 bytes for Java Panama FFM");
+static_assert(sizeof(MetalityEntityMeshDraw) == 224, "MetalityEntityMeshDraw must stay 224 bytes for Java Panama FFM");
 
 #ifdef __OBJC__
 struct RtSceneCustomBindResult {
@@ -54,6 +58,23 @@ struct RtSceneCustomBindResult {
 };
 RtSceneCustomBindResult query_rt_scene_state(MetalityRtSceneHandle scene);
 id<MTLBuffer> get_rt_emissive_light_buffer(id<MTLDevice> dev, MetalityRtSceneHandle scene, uint32_t* out_light_count);
+void reprioritize_rt_emissive_lights_for_view(
+    MetalityRtSceneHandle scene,
+    const MetalityWorldFrameUniforms* frame_uniforms
+);
+id<MTLTexture> lookup_ctx_texture(MetalityContext* ctx, MetalityTextureHandle handle);
+id<MTLSamplerState> lookup_ctx_sampler(MetalityContext* ctx, MetalitySamplerHandle handle);
+id<MTLBuffer> lookup_ctx_buffer(MetalityContext* ctx, MetalityBufferHandle handle);
+id<MTLLibrary> lookup_ctx_library(MetalityContext* ctx, MetalityShaderHandle handle);
+void encode_rt_scene_iris_shadow_map(
+    MetalityContext* ctx,
+    MetalityRtSceneHandle scene,
+    const MetalityIrisFrameUniforms* frame_u,
+    id<MTLTexture> shadowtex0,
+    id<MTLTexture> shadowtex1,
+    id<MTLTexture> shadowcolor0,
+    float shadow_bias
+);
 RtSceneCustomBindResult bind_rt_scene_for_custom_compute(
     id<MTLDevice> dev,
     MetalityRtSceneHandle scene,
@@ -76,6 +97,14 @@ void bind_rt_scene_for_custom_fragment(
     uint32_t shadow_buf_slot,
     uint32_t entity_shadow_buf_slot = 6u
 );
+bool bind_rt_scene_bvh_for_fragment(
+    id<MTLDevice> dev,
+    MetalityRtSceneHandle scene,
+    id<MTLRenderCommandEncoder> enc,
+    uint32_t tlas_buf_slot,
+    uint32_t meta_buf_slot,
+    uint32_t offsets_buf_slot
+);
 
 struct RasterShadowRenderResult {
     id<MTLTexture> shadow_atlas_tex = nil;
@@ -88,6 +117,18 @@ RasterShadowRenderResult render_raster_shadow_map(
     const MetalityWorldFrameUniforms* frame_uniforms,
     uint32_t cascade_resolution,
     uint32_t cascade_count = 3u
+);
+
+struct EntityShadowRenderResult {
+    id<MTLTexture> entity_shadow_tex = nil;
+    bool valid = false;
+};
+EntityShadowRenderResult render_entity_shadow_map(
+    MetalityContext* ctx,
+    MetalityRtSceneHandle scene,
+    const MetalityWorldFrameUniforms* frame_uniforms,
+    uint32_t resolution,
+    bool preserve_terrain_cascades
 );
 #endif
 
@@ -136,6 +177,10 @@ struct FastBufferSlot {
     __unsafe_unretained id<MTLBuffer> mtl_buffer = nil;
     uint64_t size_bytes = 0;
     void* cpu_ptr = nullptr;
+    __unsafe_unretained id<MTLTexture> cached_tex_view = nil;
+    uint64_t cached_tex_offset = UINT64_MAX;
+    uint64_t cached_tex_size = 0;
+    uint32_t cached_tex_fmt = 0;
 };
 
 struct FastTextureSlot {
@@ -164,6 +209,10 @@ struct FastPsoSlot {
 struct ActiveEncoderState {
     const void* bound_encoder_ptr = nullptr;
     MetalityPsoHandle bound_pso = 0;
+    const void* bound_dss_ptr = nullptr;
+    MetalityCullMode bound_cull = METALITY_CULL_NONE;
+    uint32_t bound_fill = 0u;
+    bool has_cull_fill = false;
     float bound_depth_bias = 0.0f;
     float bound_slope_scale = 0.0f;
     bool has_depth_bias = false;
@@ -177,6 +226,10 @@ struct ActiveEncoderState {
     void reset() noexcept {
         bound_encoder_ptr = nullptr;
         bound_pso = 0;
+        bound_dss_ptr = nullptr;
+        bound_cull = METALITY_CULL_NONE;
+        bound_fill = 0u;
+        has_cull_fill = false;
         has_depth_bias = false;
         for (int i = 0; i < 32; ++i) { bound_vb[i] = 0; bound_vb_off[i] = UINT64_MAX; }
         for (int i = 0; i < 16; ++i) {
@@ -232,7 +285,16 @@ struct MetalityContextImpl {
     std::thread::id render_thread_id{};
     uint32_t active_pass_width = 0;
     uint32_t active_pass_height = 0;
+    uint32_t cbs_since_present = 0;
+    std::atomic<uint32_t> cbs_last_presented{0};
+    std::atomic<uint64_t> total_begin_wait_ns{0};
+    std::atomic<uint64_t> total_drawable_wait_ns{0};
+    std::atomic<uint64_t> total_fence_wait_ns{0};
+    std::atomic<uint64_t> total_command_buffers{0};
+    std::atomic<uint64_t> total_presented_frames{0};
     std::shared_ptr<std::atomic<uint64_t>> last_gpu_time_ns = std::make_shared<std::atomic<uint64_t>>(0);
+    std::shared_ptr<std::atomic<uint64_t>> pending_gpu_time_ns = std::make_shared<std::atomic<uint64_t>>(0);
+    std::shared_ptr<std::atomic<uint64_t>> last_presented_gpu_ns = std::make_shared<std::atomic<uint64_t>>(0);
 
     mutable std::mutex resource_mutex;
     uint64_t next_resource_handle = 1;
@@ -246,7 +308,10 @@ struct MetalityContextImpl {
     std::unordered_map<MetalityPsoHandle, metality::PipelineStateEntry> render_psos;
     std::unordered_map<uint64_t, MetalityPsoHandle> builtin_pso_cache;
     MetalityShaderHandle builtin_blaze3d_lib = 0;
+    MetalitySamplerHandle present_sampler = 0;
     metality::ActiveEncoderState enc_state{};
+    bool iris_draw_active = false;
+    MetalityIrisDrawUniforms iris_last_draw_u{};
 
 #ifdef __OBJC__
     std::unique_ptr<metality::FastBufferSlot[]> fast_buf_cache = std::make_unique<metality::FastBufferSlot[]>(metality::kFastBufSlots);
@@ -262,6 +327,10 @@ struct MetalityContextImpl {
         s.mtl_buffer = e.mtl_buffer;
         s.size_bytes = e.size_bytes;
         s.cpu_ptr = e.cpu_ptr;
+        s.cached_tex_view = e.cached_tex_view;
+        s.cached_tex_offset = e.cached_tex_offset;
+        s.cached_tex_size = e.cached_tex_size;
+        s.cached_tex_fmt = e.cached_tex_fmt;
         s.seq.store(v + 2u, std::memory_order_release);
     }
     inline void fast_buf_invalidate_locked(MetalityBufferHandle h) noexcept {
@@ -273,6 +342,10 @@ struct MetalityContextImpl {
             s.mtl_buffer = nil;
             s.size_bytes = 0;
             s.cpu_ptr = nullptr;
+            s.cached_tex_view = nil;
+            s.cached_tex_offset = UINT64_MAX;
+            s.cached_tex_size = 0;
+            s.cached_tex_fmt = 0;
             s.seq.store(v + 2u, std::memory_order_release);
         }
     }
@@ -317,6 +390,11 @@ struct MetalityContextImpl {
 #endif
 
 #ifdef __OBJC__
+    static constexpr size_t kTexStagingSlots = 4u;
+    static constexpr size_t kTexStagingRingBytes = 2u * 1024u * 1024u;
+    id<MTLBuffer> tex_staging_ring[kTexStagingSlots] = {nil, nil, nil, nil};
+    size_t tex_staging_off[kTexStagingSlots] = {};
+    size_t tex_staging_cap[kTexStagingSlots] = {};
     id<MTLDevice> device = nil;
     id<MTLCommandQueue> command_queue = nil;
     id<MTLSharedEvent> frame_event = nil;

@@ -1,7 +1,9 @@
 #include "metality/render_graph.hpp"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
+#include <unordered_set>
 
 namespace {
 
@@ -15,7 +17,9 @@ uint64_t bytes_per_pixel(MetalityPixelFormat fmt) {
         case METALITY_FORMAT_R32_FLOAT:
         case METALITY_FORMAT_DEPTH32_FLOAT:
         case METALITY_FORMAT_RG16_FLOAT:
+        case METALITY_FORMAT_RGBA8_SNORM:
             return 4;
+        case METALITY_FORMAT_RG8_UNORM:
         case METALITY_FORMAT_R16_FLOAT:
             return 2;
         case METALITY_FORMAT_R8_UNORM:
@@ -181,6 +185,46 @@ void metality_graph_compile_tbdr(
             }
         }
         dram_with_tbdr += footprint;
+    }
+
+    // Also account for intra-group TBDR encoder-coalescing savings:
+    // non-memoryless attachments staying resident in Tile SRAM across consecutive fused passes
+    // eliminate a full DRAM store + reload round-trip per fused pass transition.
+    uint32_t active_grp = UINT32_MAX;
+    std::unordered_set<uint32_t> group_written_non_memoryless;
+    for (size_t p = 0; p < graph->passes.size(); ++p) {
+        const auto& pass = graph->passes[p];
+        if (pass.fused_group_id != active_grp) {
+            group_written_non_memoryless.clear();
+            active_grp = pass.fused_group_id;
+        } else {
+            std::unordered_set<uint32_t> touched;
+            for (uint32_t tid : pass.reads) {
+                if (tid < graph->textures.size() &&
+                    !graph->textures[tid].promoted_to_memoryless &&
+                    group_written_non_memoryless.count(tid) > 0) {
+                    touched.insert(tid);
+                }
+            }
+            for (uint32_t tid : pass.writes) {
+                if (tid < graph->textures.size() &&
+                    !graph->textures[tid].promoted_to_memoryless &&
+                    group_written_non_memoryless.count(tid) > 0) {
+                    touched.insert(tid);
+                }
+            }
+            for (uint32_t tid : touched) {
+                const auto& tex = graph->textures[tid];
+                const uint64_t footprint =
+                    static_cast<uint64_t>(tex.width) * static_cast<uint64_t>(tex.height) * bytes_per_pixel(tex.format);
+                dram_without_tbdr += 2ULL * footprint;
+            }
+        }
+        for (uint32_t tid : pass.writes) {
+            if (tid < graph->textures.size() && !graph->textures[tid].promoted_to_memoryless) {
+                group_written_non_memoryless.insert(tid);
+            }
+        }
     }
 
     if (out_stats) {

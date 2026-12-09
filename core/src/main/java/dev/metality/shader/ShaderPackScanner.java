@@ -28,8 +28,31 @@ public final class ShaderPackScanner {
             String displayName,
             Path path,
             ShaderPackFormat format,
-            boolean external
-    ) {}
+            boolean external,
+            ShaderPackCompatibility.Result compatibility
+    ) {
+        public DiscoveredPack(
+                String id,
+                String displayName,
+                Path path,
+                ShaderPackFormat format,
+                boolean external
+        ) {
+            this(id, displayName, path, format, external, ShaderPackCompatibility.compatibleDefault(displayName));
+        }
+
+        public boolean compatible() {
+            return compatibility == null || compatibility.isCompatible();
+        }
+
+        public String packVersion() {
+            return compatibility != null ? compatibility.packVersion() : "";
+        }
+
+        public Integer shaderAbi() {
+            return compatibility != null ? compatibility.declaredShaderAbi() : null;
+        }
+    }
 
     private ShaderPackScanner() {}
 
@@ -57,7 +80,8 @@ public final class ShaderPackScanner {
                             Path canonical = canonicalize(entry);
                             if (seenNormalized.add(canonical)) {
                                 String display = stripZipExtension(name);
-                                discovered.add(new DiscoveredPack(name, display, entry, fmt, false));
+                                ShaderPackCompatibility.Result compat = ShaderPackCompatibility.evaluate(entry, fmt);
+                                discovered.add(new DiscoveredPack(name, display, entry, fmt, false, compat));
                             }
                         }
                     }
@@ -75,12 +99,14 @@ public final class ShaderPackScanner {
                     String name = extraActivePackPath.getFileName() != null
                             ? extraActivePackPath.getFileName().toString()
                             : extraActivePackPath.toString();
+                    ShaderPackCompatibility.Result compat = ShaderPackCompatibility.evaluate(extraActivePackPath, fmt);
                     discovered.add(new DiscoveredPack(
                             extraActivePackPath.toAbsolutePath().toString(),
                             stripZipExtension(name),
                             extraActivePackPath,
                             fmt,
-                            true
+                            true,
+                            compat
                     ));
                 }
             }

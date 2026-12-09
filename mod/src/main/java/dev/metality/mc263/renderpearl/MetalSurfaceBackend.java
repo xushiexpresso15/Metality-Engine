@@ -6,6 +6,7 @@ import com.mojang.renderpearl.api.textures.GpuTextureView;
 import com.mojang.renderpearl.backend.api.CommandEncoderBackend;
 import com.mojang.renderpearl.backend.api.GpuSurfaceBackend;
 import dev.metality.backend.MetalGpuDevice;
+import dev.metality.mc263.bench.MetalityFrameProfiler;
 import java.nio.IntBuffer;
 import java.util.Collection;
 import java.util.EnumSet;
@@ -91,11 +92,15 @@ public final class MetalSurfaceBackend implements GpuSurfaceBackend {
         if (closed || !(view instanceof MetalPearlTextureView metalView)) {
             return;
         }
+        long t0 = MetalityFrameProfiler.ENABLED ? System.nanoTime() : 0L;
         if (encoder instanceof MetalCommandEncoderBackend metalEncoder) {
             metalEncoder.submitRenderPass();
         }
         metalDevice.commandEncoder().presentBlitTexture(metalView.metalTexture().nativeTexture());
         deviceBackend.onSurfaceBlitEncoded();
+        if (MetalityFrameProfiler.ENABLED) {
+            MetalityFrameProfiler.recordPresentBlit(System.nanoTime() - t0);
+        }
     }
 
     @Override
@@ -103,7 +108,11 @@ public final class MetalSurfaceBackend implements GpuSurfaceBackend {
         if (closed) {
             return;
         }
+        long t0 = MetalityFrameProfiler.ENABLED ? System.nanoTime() : 0L;
         deviceBackend.onSurfacePresent();
+        if (MetalityFrameProfiler.ENABLED) {
+            MetalityFrameProfiler.recordPresentSubmit(System.nanoTime() - t0);
+        }
     }
 
     @Override

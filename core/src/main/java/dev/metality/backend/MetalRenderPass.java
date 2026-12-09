@@ -9,10 +9,16 @@ import java.lang.foreign.MemorySegment;
 public final class MetalRenderPass implements AutoCloseable {
 
     private final MetalGpuDevice device;
+    private final boolean externallyManaged;
     private boolean ended = false;
 
     MetalRenderPass(MetalGpuDevice device) {
+        this(device, false);
+    }
+
+    MetalRenderPass(MetalGpuDevice device, boolean externallyManaged) {
         this.device = device;
+        this.externallyManaged = externallyManaged;
     }
 
     public void setPipeline(long psoHandle) {
@@ -110,6 +116,46 @@ public final class MetalRenderPass implements AutoCloseable {
         );
     }
 
+    public void multiDrawIndexedPacked(
+            MetalGpuBuffer indexBuffer,
+            boolean indexIsU16,
+            MemorySegment drawParamsTriplets,
+            int instanceCount,
+            int baseInstance,
+            int drawCount
+    ) {
+        ensureActive();
+        device.ffm().cmdMultiDrawIndexedPacked(
+                device.nativeContext(),
+                indexBuffer.handle(),
+                indexIsU16,
+                drawParamsTriplets,
+                drawCount,
+                instanceCount,
+                baseInstance
+        );
+    }
+
+    public void multiDrawIndexedArrays(
+            MetalGpuBuffer indexBuffer,
+            boolean indexIsU16,
+            MemorySegment byteOffsetsU64,
+            MemorySegment indexCountsI32,
+            MemorySegment vertexOffsetsI32,
+            int drawCount
+    ) {
+        ensureActive();
+        device.ffm().cmdMultiDrawIndexedArrays(
+                device.nativeContext(),
+                indexBuffer.handle(),
+                indexIsU16,
+                byteOffsetsU64,
+                indexCountsI32,
+                vertexOffsetsI32,
+                drawCount
+        );
+    }
+
     private void ensureActive() {
         if (ended) {
             throw new IllegalStateException("MetalRenderPass has already been closed!");
@@ -120,8 +166,10 @@ public final class MetalRenderPass implements AutoCloseable {
     public void close() {
         if (!ended) {
             ended = true;
-            MetalityFFM ffm = device.ffm();
-            ffm.cmdEndRenderPass(device.nativeContext());
+            if (!externallyManaged) {
+                MetalityFFM ffm = device.ffm();
+                ffm.cmdEndRenderPass(device.nativeContext());
+            }
         }
     }
 }

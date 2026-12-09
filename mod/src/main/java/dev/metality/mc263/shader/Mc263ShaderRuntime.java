@@ -1,19 +1,30 @@
 package dev.metality.mc263.shader;
 
 import com.mojang.blaze3d.pipeline.RenderTarget;
+import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.PoseStack;
+import com.mojang.renderpearl.api.GpuFormat;
+import com.mojang.renderpearl.api.commands.RenderPass;
+import com.mojang.renderpearl.api.textures.GpuSampler;
+import com.mojang.renderpearl.api.textures.GpuTexture;
+import com.mojang.renderpearl.api.textures.GpuTextureView;
 import dev.metality.api.pipeline.CustomRenderPassContext;
 import dev.metality.api.pipeline.CustomRenderPassHook;
 import dev.metality.api.shader.ShaderPackFormat;
 import dev.metality.api.shader.ShaderPackOption;
 import dev.metality.api.shader.ShaderPackService.ActivePackInfo;
+import dev.metality.backend.MetalGpuTexture;
 import dev.metality.config.MetalitySettingsConfig;
 import dev.metality.impl.DefaultMetalityEngine;
+import dev.metality.mc263.bench.MetalityFrameProfiler;
 import dev.metality.mc263.mixin.GameRendererAccessor;
 import dev.metality.mc263.renderpearl.MetalDeviceBackend;
 import dev.metality.mc263.renderpearl.MetalPearlTexture;
+import dev.metality.mc263.renderpearl.MetalPearlTextureView;
 import dev.metality.mc263.world.Mc263ChunkAdapter;
 import dev.metality.nativebridge.MetalityFFM;
+import dev.metality.shader.IncompatibleShaderPackException;
+import dev.metality.shader.ShaderPackCompatibility;
 import dev.metality.shader.ShaderPackScanner;
 import java.io.IOException;
 import java.nio.file.Files;
@@ -24,13 +35,22 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalDouble;
 import java.util.UUID;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.GameRenderer;
+import net.minecraft.client.renderer.WeatherEffectRenderer;
+import net.minecraft.client.renderer.WorldBorderRenderer;
+import net.minecraft.client.renderer.chunk.ChunkSectionLayerGroup;
+import net.minecraft.client.renderer.chunk.ChunkSectionsToRender;
+import net.minecraft.client.renderer.feature.FeatureRenderDispatcher;
+import net.minecraft.client.renderer.state.OptionsRenderState;
 import net.minecraft.client.renderer.state.level.CameraRenderState;
 import net.minecraft.client.renderer.state.level.LevelRenderState;
 import net.minecraft.client.renderer.state.level.SkyRenderState;
+import net.minecraft.client.renderer.texture.TextureAtlas;
+import net.minecraft.client.renderer.texture.TextureManager;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.tags.FluidTags;
@@ -84,6 +104,7 @@ public final class Mc263ShaderRuntime {
 
     private static final Logger LOGGER = LoggerFactory.getLogger("Metality/ShaderRuntime");
     private static volatile boolean autoLoadAttempted = false;
+    private static volatile String lastStartupCompatibilityWarning = "";
     private static volatile Boolean cachedStartupApertureActive = null;
     private static long frameCounter = 0L;
     private static final Matrix4f lastViewProjMat = new Matrix4f();
@@ -94,6 +115,7 @@ public final class Mc263ShaderRuntime {
     private static ClientLevel lastClientLevel = null;
     private static boolean hasHistory = false;
     private static volatile boolean fastStateInitialized = false;
+    private static volatile boolean nativeWorldSceneNeeded = false;
     private static volatile boolean fastApertureActive = false;
     private static volatile boolean fastSuppressVanillaWater = false;
     private static volatile Boolean fastConnectedGlass = null;
@@ -104,6 +126,20 @@ public final class Mc263ShaderRuntime {
     private static boolean lastWaterSuppressed = false;
     private static boolean lastDisableShade = false;
     private static volatile boolean pendingLightmapRefresh = false;
+
+    private static final Vector4f TRANSPARENT_CLEAR = new Vector4f(0.0f, 0.0f, 0.0f, 0.0f);
+    private static MetalPearlTexture translucentColorTex = null;
+    private static MetalPearlTextureView translucentColorView = null;
+    private static MetalPearlTexture translucentDepthTex = null;
+    private static MetalPearlTextureView translucentDepthView = null;
+    private static GpuFormat translucentColorFormat = null;
+    private static GpuFormat translucentDepthFormat = null;
+    private static int translucentWidth = 0;
+    private static int translucentHeight = 0;
+    private static boolean translucentLayerReady = false;
+    private static ChunkSectionsToRender deferredTranslucentChunks;
+    private static FeatureRenderDispatcher.PreparedFrame deferredTranslucentFeatures;
+    private static boolean deferredTranslucentPending = false;
 
     // Reusable render-thread scratch objects (zero per-frame heap allocations!)
     private static final Matrix4f SCRATCH_PROJ = new Matrix4f();
@@ -171,7 +207,7 @@ public final class Mc263ShaderRuntime {
 
     private static final int MAX_WATER_RIPPLES = 64;
     private static final float RIPPLE_LIFETIME_SEC = 2.8f;
-    private static final int MAX_ENTITY_SHADOW_CASTERS = 256;
+    private static final int MAX_ENTITY_SHADOW_CASTERS = 72;
     private static final List<RippleEvent> ACTIVE_RIPPLES = new ArrayList<>();
     private static final Map<UUID, EntityWaterState> ENTITY_WATER_STATES = new HashMap<>();
     private static ClientLevel lastRippleLevel = null;
@@ -197,6 +233,10 @@ public final class Mc263ShaderRuntime {
     public record PackActionResult(boolean success, String message) {}
 
     private Mc263ShaderRuntime() {}
+
+    static boolean isStartupLoadedAndNotIris() {
+        return autoLoadAttempted && !Mc263IrisBridge.isLegacyIrisActive();
+    }
 
     /** Lock-free hot-path query for FluidRendererMixin (per-block chunk meshing). */
     public static boolean shouldSuppressVanillaWaterMesh() {
@@ -232,6 +272,11 @@ public final class Mc263ShaderRuntime {
     /** Lock-free hot-path query for SuspendedParticleMixin (kills opaque underwater dust fireflies above water). */
     public static boolean shouldSuppressUnderwaterParticles() {
         return fastSuppressUnderwaterParticles;
+    }
+
+    /** Lock-free hot-path query for WaterDropParticleMixin / DripParticleMixin (clear translucent rain & water drops). */
+    public static boolean shouldStylizeWaterParticles() {
+        return isApertureWorldShaderActive() && !Mc263IrisBridge.isMainPassInterceptActive();
     }
 
     /** Lock-free hot-path query for RenderSectionRegionMixin / LightmapMixin / SkyRendererMixin. */
@@ -295,6 +340,10 @@ public final class Mc263ShaderRuntime {
         return MetalDeviceBackend.activeInstance()
                 .map(b -> b.settingsConfig().isSuppressVanillaWater())
                 .orElse(true);
+    }
+
+    public static boolean isNativeWorldSceneNeeded() {
+        return nativeWorldSceneNeeded;
     }
 
     private static boolean computeApertureActiveSlow() {
@@ -398,6 +447,12 @@ public final class Mc263ShaderRuntime {
         ensureStartupShaderPackLoaded(backend, engine, viewport[0], viewport[1]);
     }
 
+    public static String consumeStartupCompatibilityWarning() {
+        String msg = lastStartupCompatibilityWarning;
+        lastStartupCompatibilityWarning = "";
+        return msg != null ? msg : "";
+    }
+
     public static PackActionResult applyShaderPackSelection(boolean enabled, Path packPath) {
         Optional<MetalDeviceBackend> backendOpt = MetalDeviceBackend.activeInstance();
         if (backendOpt.isEmpty()) {
@@ -407,15 +462,14 @@ public final class Mc263ShaderRuntime {
         DefaultMetalityEngine engine = backend.publicEngine();
         MetalitySettingsConfig cfg = backend.settingsConfig();
 
-        cfg.setShadersEnabled(enabled);
-        if (packPath != null) {
-            String stored = toConfigPackReference(backend.gameDir(), packPath);
-            cfg.setActiveShaderPack(stored);
-        }
-        cfg.save();
-
         if (!enabled || packPath == null) {
+            cfg.setShadersEnabled(enabled);
+            if (packPath != null) {
+                cfg.setActiveShaderPack(toConfigPackReference(backend.gameDir(), packPath));
+            }
+            cfg.save();
             engine.shaders().unloadPack();
+            Mc263IrisBridge.invalidatePackState();
             autoLoadAttempted = true;
             cachedStartupApertureActive = false;
             hasHistory = false;
@@ -431,10 +485,19 @@ public final class Mc263ShaderRuntime {
 
         int[] viewport = resolveViewportSize();
         try {
+            ShaderPackFormat detectedFmt = ShaderPackScanner.detectFormat(packPath);
+            ShaderPackCompatibility.verifyOrThrow(packPath, detectedFmt);
+            cfg.setShadersEnabled(true);
+            cfg.setActiveShaderPack(toConfigPackReference(backend.gameDir(), packPath));
+            cfg.save();
+
             Map<String, String> overrides = MetalitySettingsConfig.loadPackOverrides(
                     backend.gameDir(), packKeyFor(backend.gameDir(), packPath)
             );
             ActivePackInfo info = engine.shaders().loadPack(packPath, viewport[0], viewport[1], 1.0f, overrides);
+            lastStartupCompatibilityWarning = "";
+            Mc263IrisBridge.invalidatePackState();
+            syncLegacyIrisLighting(engine, info);
             autoLoadAttempted = true;
             boolean apertureActive = (info.format() == ShaderPackFormat.APERTURE_TS);
             cachedStartupApertureActive = apertureActive;
@@ -449,6 +512,9 @@ public final class Mc263ShaderRuntime {
             LOGGER.info("[Metality] Switched shader pack to '{}' (format={}, overrides={})",
                     info.packName(), info.format(), overrides.size());
             return new PackActionResult(true, "已載入光影包: " + info.packName());
+        } catch (IncompatibleShaderPackException incompat) {
+            LOGGER.warn("[Metality] Blocked incompatible shader pack {}: {}", packPath, incompat.getMessage());
+            return new PackActionResult(false, incompat.result().detailMessage());
         } catch (Throwable t) {
             LOGGER.error("[Metality] Failed to switch shader pack to {}", packPath, t);
             return new PackActionResult(false, "載入失敗: " + t.getMessage());
@@ -474,7 +540,11 @@ public final class Mc263ShaderRuntime {
         if (target == null) {
             List<ShaderPackScanner.DiscoveredPack> found = ShaderPackScanner.scan(shaderPacksDirectory(), null);
             if (!found.isEmpty()) {
-                target = found.get(0).path();
+                target = found.stream()
+                        .filter(ShaderPackScanner.DiscoveredPack::compatible)
+                        .findFirst()
+                        .orElse(found.get(0))
+                        .path();
             }
         }
         if (target == null) {
@@ -499,6 +569,8 @@ public final class Mc263ShaderRuntime {
         }
         try {
             ActivePackInfo info = engine.shaders().reloadActivePack();
+            Mc263IrisBridge.invalidatePackState();
+            syncLegacyIrisLighting(engine, info);
             hasHistory = false;
             requestLightmapRefresh();
             boolean apertureActive = (info.format() == ShaderPackFormat.APERTURE_TS);
@@ -506,6 +578,9 @@ public final class Mc263ShaderRuntime {
             boolean disableShade = apertureActive && engine.nativeShaders().isDisableShadeEnabled();
             syncWorldRenderState(apertureActive, suppressWater, disableShade);
             return new PackActionResult(true, "已重新載入光影包: " + info.packName());
+        } catch (IncompatibleShaderPackException incompat) {
+            LOGGER.warn("[Metality] Reload blocked for incompatible shader pack: {}", incompat.getMessage());
+            return new PackActionResult(false, incompat.result().detailMessage());
         } catch (Throwable t) {
             LOGGER.error("[Metality] Failed to reload active shader pack", t);
             return new PackActionResult(false, "重載失敗: " + t.getMessage());
@@ -580,6 +655,7 @@ public final class Mc263ShaderRuntime {
 
     public static void resetTemporalHistory() {
         hasHistory = false;
+        translucentLayerReady = false;
     }
 
     private static String toConfigPackReference(Path gameDir, Path packPath) {
@@ -624,11 +700,36 @@ public final class Mc263ShaderRuntime {
         return true;
     }
 
+    private static boolean lastIrisOldLightingDisabled = false;
+    private static boolean lastIrisSeparateAo = false;
+
+    private static void syncLegacyIrisLighting(DefaultMetalityEngine engine, ActivePackInfo info) {
+        boolean isLegacy = (info != null && info.format() == ShaderPackFormat.LEGACY_IRIS_GLSL);
+        Mc263IrisBridge.setLegacyIrisPackLoaded(isLegacy);
+        if (isLegacy) {
+            var legacyPack = engine.activeLegacyPack();
+            if (legacyPack != null && legacyPack.config() != null) {
+                var cfg = legacyPack.config();
+                Mc263IrisBridge.setIrisLightingConfig(!cfg.oldLighting(), cfg.separateAo());
+                return;
+            }
+        }
+        Mc263IrisBridge.setIrisLightingConfig(false, false);
+    }
+
     private static void syncWorldRenderState(boolean apertureActive, boolean suppressWater, boolean disableShade) {
         boolean firstInit = !fastStateInitialized;
+        boolean prevSceneNeeded = nativeWorldSceneNeeded;
+        boolean sceneNeeded = apertureActive || Mc263IrisBridge.isLegacyIrisActive();
+        boolean irisOldLit = Mc263IrisBridge.isOldLightingDisabled();
+        boolean irisSepAo = Mc263IrisBridge.isSeparateAoActive();
         boolean changed = apertureActive != lastApertureActive
+                || sceneNeeded != prevSceneNeeded
                 || suppressWater != lastWaterSuppressed
-                || disableShade != lastDisableShade;
+                || disableShade != lastDisableShade
+                || irisOldLit != lastIrisOldLightingDisabled
+                || irisSepAo != lastIrisSeparateAo;
+        nativeWorldSceneNeeded = sceneNeeded;
         fastApertureActive = apertureActive;
         fastSuppressVanillaWater = suppressWater;
         fastDisableShade = disableShade;
@@ -636,19 +737,220 @@ public final class Mc263ShaderRuntime {
             fastSuppressUnderwaterParticles = false;
         }
         fastStateInitialized = true;
+        if (sceneNeeded && !prevSceneNeeded) {
+            Mc263ChunkAdapter.invalidateAllSections();
+        }
         if (changed) {
             lastApertureActive = apertureActive;
             lastWaterSuppressed = suppressWater;
             lastDisableShade = disableShade;
+            lastIrisOldLightingDisabled = irisOldLit;
+            lastIrisSeparateAo = irisSepAo;
             pendingLightmapRefresh = true;
             hasHistory = false;
-            if (!firstInit) {
+            if (!firstInit || (sceneNeeded && !prevSceneNeeded)) {
                 Minecraft mcInstance = Minecraft.getInstance();
                 if (mcInstance.levelExtractor != null && mcInstance.level != null) {
                     mcInstance.levelExtractor.allChanged();
                 }
             }
         }
+    }
+
+    public static void onLevelRenderBegin(
+            GameRenderer gameRenderer,
+            LevelRenderState levelRenderState,
+            CameraRenderState cameraRenderState,
+            Vector4f fogColor
+    ) {
+        translucentLayerReady = false;
+        deferredTranslucentPending = false;
+        deferredTranslucentChunks = null;
+        deferredTranslucentFeatures = null;
+        Mc263EntityShadowRecorder.beginFrame();
+        Mc263IrisBridge.onLevelRenderBegin(gameRenderer, levelRenderState, cameraRenderState, fogColor);
+    }
+
+    public static void deferClassicTransparency(
+            ChunkSectionsToRender chunkSections,
+            FeatureRenderDispatcher.PreparedFrame preparedFrame
+    ) {
+        deferredTranslucentChunks = chunkSections;
+        deferredTranslucentFeatures = preparedFrame;
+        deferredTranslucentPending = true;
+    }
+
+    public static void flushDeferredClassicTransparency(
+            GameRenderer gameRenderer,
+            TextureManager textureManager,
+            GpuSampler chunkLayerSampler,
+            OptionsRenderState optionsRenderState,
+            LevelRenderState levelRenderState,
+            WeatherEffectRenderer weatherEffectRenderer,
+            WorldBorderRenderer worldBorderRenderer
+    ) {
+        if (!deferredTranslucentPending) {
+            return;
+        }
+        ChunkSectionsToRender chunks = deferredTranslucentChunks;
+        FeatureRenderDispatcher.PreparedFrame features = deferredTranslucentFeatures;
+        deferredTranslucentPending = false;
+        deferredTranslucentChunks = null;
+        deferredTranslucentFeatures = null;
+        renderClassicTransparencyToOffscreen(
+                gameRenderer,
+                chunks,
+                features,
+                textureManager,
+                chunkLayerSampler,
+                optionsRenderState,
+                levelRenderState,
+                weatherEffectRenderer,
+                worldBorderRenderer
+        );
+    }
+
+    public static boolean renderClassicTransparencyToOffscreen(
+            GameRenderer gameRenderer,
+            ChunkSectionsToRender chunkSections,
+            FeatureRenderDispatcher.PreparedFrame preparedFrame,
+            TextureManager textureManager,
+            GpuSampler chunkLayerSampler,
+            OptionsRenderState optionsRenderState,
+            LevelRenderState levelRenderState,
+            WeatherEffectRenderer weatherEffectRenderer,
+            WorldBorderRenderer worldBorderRenderer
+    ) {
+        Optional<MetalDeviceBackend> backendOpt = MetalDeviceBackend.activeInstance();
+        if (backendOpt.isEmpty() || gameRenderer == null || levelRenderState == null) {
+            return false;
+        }
+        RenderTarget mainTarget = gameRenderer.mainRenderTarget();
+        if (mainTarget == null
+                || !(mainTarget.getColorTexture() instanceof MetalPearlTexture mainColor)
+                || !(mainTarget.getDepthTexture() instanceof MetalPearlTexture mainDepth)) {
+            return false;
+        }
+
+        MetalDeviceBackend backend = backendOpt.get();
+        int w = Math.max(1, mainTarget.width);
+        int h = Math.max(1, mainTarget.height);
+        GpuFormat cFmt = mainColor.getFormat();
+        GpuFormat dFmt = mainDepth.getFormat();
+
+        if (translucentColorTex == null
+                || translucentColorTex.isClosed()
+                || translucentDepthTex == null
+                || translucentDepthTex.isClosed()
+                || translucentWidth != w
+                || translucentHeight != h
+                || translucentColorFormat != cFmt
+                || translucentDepthFormat != dFmt) {
+            if (translucentColorView != null && !translucentColorView.isClosed()) translucentColorView.close();
+            if (translucentDepthView != null && !translucentDepthView.isClosed()) translucentDepthView.close();
+            if (translucentColorTex != null && !translucentColorTex.isClosed()) translucentColorTex.close();
+            if (translucentDepthTex != null && !translucentDepthTex.isClosed()) translucentDepthTex.close();
+
+            int cUsage = GpuTexture.USAGE_RENDER_ATTACHMENT | GpuTexture.USAGE_TEXTURE_BINDING
+                    | GpuTexture.USAGE_COPY_SRC | GpuTexture.USAGE_COPY_DST;
+            translucentColorTex = (MetalPearlTexture) backend.createTexture(
+                    "MetalityTranslucentColor", cUsage, cFmt, w, h, 1, 1);
+            translucentColorView = (MetalPearlTextureView) backend.createTextureView(translucentColorTex, 0, 1);
+            translucentDepthTex = (MetalPearlTexture) backend.createTexture(
+                    "MetalityTranslucentDepth", cUsage, dFmt, w, h, 1, 1);
+            translucentDepthView = (MetalPearlTextureView) backend.createTextureView(translucentDepthTex, 0, 1);
+            translucentColorFormat = cFmt;
+            translucentDepthFormat = dFmt;
+            translucentWidth = w;
+            translucentHeight = h;
+        }
+
+        final long t0 = MetalityFrameProfiler.ENABLED ? System.nanoTime() : 0L;
+        backend.flushActiveRenderPass();
+        if (preparedFrame != null
+                && mainTarget.getColorTextureView() != null
+                && mainTarget.getDepthTextureView() != null) {
+            try (RenderPass entPass = RenderSystem.getDevice().createCommandEncoder().createRenderPass(
+                    () -> "MetalityTranslucentEntities",
+                    mainTarget.getColorTextureView(),
+                    Optional.empty(),
+                    mainTarget.getDepthTextureView(),
+                    OptionalDouble.empty()
+            )) {
+                RenderSystem.bindDefaultUniforms(entPass);
+                Mc263EntityShadowRecorder.setRecording(true);
+                try {
+                    preparedFrame.executeTranslucent(entPass);
+                } finally {
+                    Mc263EntityShadowRecorder.setRecording(false);
+                }
+            } catch (Throwable t) {
+                LOGGER.warn("[Metality] Failed main-target translucent entity pass", t);
+            }
+            backend.flushActiveRenderPass();
+        }
+        backend.metalDevice().commandEncoder().copyTextureRegion(
+                mainDepth.nativeTexture(),
+                translucentDepthTex.nativeTexture(),
+                0, 0, 0, 0, 0, w, h
+        );
+
+        try (RenderPass tPass = RenderSystem.getDevice().createCommandEncoder().createRenderPass(
+                () -> "MetalityTranslucent",
+                translucentColorView,
+                Optional.of(TRANSPARENT_CLEAR),
+                translucentDepthView,
+                OptionalDouble.empty()
+        )) {
+            RenderSystem.bindDefaultUniforms(tPass);
+            if (chunkSections != null && textureManager != null && chunkLayerSampler != null) {
+                GpuTextureView blockAtlas = textureManager.getTexture(TextureAtlas.LOCATION_BLOCKS).getTextureView();
+                chunkSections.renderGroup(
+                        ChunkSectionLayerGroup.TRANSLUCENT,
+                        tPass,
+                        chunkLayerSampler,
+                        blockAtlas,
+                        levelRenderState.renderWireframeTerrain
+                );
+            }
+            if (preparedFrame != null) {
+                Mc263EntityShadowRecorder.setRecording(true);
+                try {
+                    preparedFrame.executeTranslucentAfterTerrain(tPass);
+                } finally {
+                    Mc263EntityShadowRecorder.setRecording(false);
+                }
+            }
+            if (weatherEffectRenderer != null && levelRenderState.weatherRenderState != null) {
+                weatherEffectRenderer.render(levelRenderState.weatherRenderState, tPass);
+            }
+            if (worldBorderRenderer != null
+                    && levelRenderState.worldBorderRenderState != null
+                    && levelRenderState.cameraRenderState != null
+                    && levelRenderState.cameraRenderState.pos != null
+                    && optionsRenderState != null) {
+                worldBorderRenderer.render(
+                        levelRenderState.worldBorderRenderState,
+                        tPass,
+                        levelRenderState.cameraRenderState.pos,
+                        optionsRenderState.renderDistance * 16.0
+                );
+            }
+        } catch (Throwable t) {
+            LOGGER.warn("[Metality] Failed deferred offscreen translucent pass", t);
+            translucentLayerReady = false;
+            if (MetalityFrameProfiler.ENABLED) {
+                MetalityFrameProfiler.recordTranslucentOffscreen(System.nanoTime() - t0, 0, true);
+            }
+            return false;
+        }
+        backend.flushActiveRenderPass();
+        int trDraws = backend.lastRenderPassDrawCount();
+        translucentLayerReady = (trDraws > 0);
+        if (MetalityFrameProfiler.ENABLED) {
+            MetalityFrameProfiler.recordTranslucentOffscreen(System.nanoTime() - t0, trDraws, true);
+        }
+        return true;
     }
 
     public static void executeWorldPostComposition(
@@ -667,6 +969,24 @@ public final class Mc263ShaderRuntime {
         RenderTarget mainTarget = gameRenderer.mainRenderTarget();
         if (mainTarget == null) {
             return;
+        }
+
+        if (Mc263IrisBridge.isMainPassInterceptActive()) {
+            if (mainTarget.getColorTexture() instanceof MetalPearlTexture colorTex) {
+                MetalGpuTexture depthTex = (mainTarget.getDepthTexture() instanceof MetalPearlTexture dt)
+                        ? dt.nativeTexture()
+                        : null;
+                backend.flushActiveRenderPass();
+                Mc263IrisBridge.onLevelRenderEnd(colorTex.nativeTexture(), depthTex);
+                HOOK_CTX.frameIndex = ++frameCounter;
+                HOOK_CTX.viewportWidth = Math.max(1, mainTarget.width);
+                HOOK_CTX.viewportHeight = Math.max(1, mainTarget.height);
+                HOOK_CTX.camX = cameraRenderState.pos != null ? cameraRenderState.pos.x : 0.0;
+                HOOK_CTX.camY = cameraRenderState.pos != null ? cameraRenderState.pos.y : 64.0;
+                HOOK_CTX.camZ = cameraRenderState.pos != null ? cameraRenderState.pos.z : 0.0;
+                engine.dispatchHookStage(CustomRenderPassHook.Stage.POST_COMPOSITE, HOOK_CTX);
+                return;
+            }
         }
 
         int targetW = Math.max(1, mainTarget.width);
@@ -828,6 +1148,8 @@ public final class Mc263ShaderRuntime {
         final long currentFrame = ++frameCounter;
         if (isAperture) {
             backend.metalDevice().ensureFrameStarted();
+            Mc263EntityShadowRecorder.uploadToScene(engine.nativeRayTracingScene());
+            long tEnt0 = MetalityFrameProfiler.ENABLED ? System.nanoTime() : 0L;
             syncWorldEntitiesSinglePass(
                     engine, level, invViewRotMat, dimensionId,
                     cx, cy, cz, timeSeconds, currentFrame,
@@ -835,10 +1157,26 @@ public final class Mc263ShaderRuntime {
                     cfg.isDynamicLightsEnabled(),
                     cfg.isInteractiveRipplesEnabled()
             );
+            long tSync0 = MetalityFrameProfiler.ENABLED ? System.nanoTime() : 0L;
+            if (MetalityFrameProfiler.ENABLED) {
+                MetalityFrameProfiler.recordEntitySync(tSync0 - tEnt0, lastProfileEntityCount);
+            }
+            if (level != null) {
+                boolean useMoon = (dimensionId == 0 && sunY < -0.05f);
+                float keyDirX = useMoon ? moonX : sunX;
+                float keyDirY = useMoon ? moonY : sunY;
+                float keyDirZ = useMoon ? moonZ : sunZ;
+                Mc263ChunkAdapter.pumpMissingWorldOccluders(
+                        backend.metalDevice(), level, cx, cy, cz, keyDirX, keyDirY, keyDirZ);
+            }
             if (packInfo.hardwareRayTracingEnabled() && engine.nativeRayTracingScene().isEnabled()) {
                 engine.nativeRayTracingScene().rebuildTlas((float) cx, (float) cy, (float) cz);
             } else {
                 engine.nativeRayTracingScene().syncWorldDataOnly((float) cx, (float) cy, (float) cz);
+            }
+            if (MetalityFrameProfiler.ENABLED) {
+                MetalityFrameProfiler.recordWorldDataSync(System.nanoTime() - tSync0,
+                        engine.nativeRayTracingScene().activeSectionBlasCount());
             }
         }
         double dcx = cx - lastCamX;
@@ -889,7 +1227,19 @@ public final class Mc263ShaderRuntime {
                 null
         );
 
+        if (translucentLayerReady && translucentColorTex != null && !translucentColorTex.isClosed()
+                && translucentDepthTex != null && !translucentDepthTex.isClosed()) {
+            engine.setWorldTranslucentLayer(translucentColorTex.nativeTexture(), translucentDepthTex.nativeTexture());
+        } else {
+            engine.setWorldTranslucentLayer(null, null);
+        }
+        translucentLayerReady = false;
+
+        long tShader0 = MetalityFrameProfiler.ENABLED ? System.nanoTime() : 0L;
         engine.executeWorldShader(colorTex.nativeTexture(), depthTex.nativeTexture(), worldFrame);
+        if (MetalityFrameProfiler.ENABLED) {
+            MetalityFrameProfiler.recordShaderExec(System.nanoTime() - tShader0);
+        }
         lastViewProjMat.set(viewProjMat);
         lastCamX = cx;
         lastCamY = cy;
@@ -907,7 +1257,7 @@ public final class Mc263ShaderRuntime {
         engine.dispatchHookStage(CustomRenderPassHook.Stage.POST_COMPOSITE, HOOK_CTX);
     }
 
-    private static void ensureStartupShaderPackLoaded(
+    static void ensureStartupShaderPackLoaded(
             MetalDeviceBackend backend,
             DefaultMetalityEngine engine,
             int width,
@@ -930,6 +1280,8 @@ public final class Mc263ShaderRuntime {
                     backend.gameDir(), packKeyFor(backend.gameDir(), packPath)
             );
             ActivePackInfo info = engine.shaders().loadPack(packPath, width, height, 1.0f, overrides);
+            Mc263IrisBridge.invalidatePackState();
+            syncLegacyIrisLighting(engine, info);
             boolean apertureActive = (info.format() == ShaderPackFormat.APERTURE_TS);
             cachedStartupApertureActive = apertureActive;
             engine.rayTracing().setEnabled(
@@ -953,6 +1305,10 @@ public final class Mc263ShaderRuntime {
                     engine.shaders().activePackProfiles().size(),
                     overrides.size()
             );
+            lastStartupCompatibilityWarning = "";
+        } catch (IncompatibleShaderPackException incompat) {
+            lastStartupCompatibilityWarning = incompat.result().detailMessage();
+            LOGGER.warn("[Metality] Skipped incompatible startup shader pack {}: {}", packPath, incompat.getMessage());
         } catch (Throwable t) {
             LOGGER.error("[Metality] Failed to load startup shader pack from {}", packPath, t);
         }
@@ -1046,9 +1402,11 @@ public final class Mc263ShaderRuntime {
         boolean doShadows = level != null && mc.options.entityShadows().get();
         SCRATCH_ENTITY_LIGHTS.clear();
         SCRATCH_SHADOW_CANDS.clear();
+        int scannedEntities = 0;
 
         if (level != null && (dynamicLightsEnabled || doRipples || doShadows)) {
             for (Entity entity : level.entitiesForRendering()) {
+                scannedEntities++;
                 if (entity == null || entity == player) {
                     continue;
                 }
@@ -1110,8 +1468,8 @@ public final class Mc263ShaderRuntime {
                     processEntityWaterRipple(level, entity, cx, cy, cz, timeSeconds, currentFrame);
                 }
 
-                // C. Entity shadow casters (<= 44m)
-                if (doShadows && distSq <= 46.0 * 46.0
+                // C. Entity shadow casters (<= 64m so flying entities far above ground still cast shadows)
+                if (doShadows && distSq <= 64.0 * 64.0
                         && !entity.isInvisible()
                         && !(entity instanceof HangingEntity)
                         && !(entity instanceof Display)
@@ -1128,7 +1486,7 @@ public final class Mc263ShaderRuntime {
                         double sdy = pos.y - cy;
                         double sdz = pos.z - cz;
                         double sDistSq = sdx * sdx + sdy * sdy + sdz * sdz;
-                        if (sDistSq <= 44.0 * 44.0) {
+                        if (sDistSq <= 62.0 * 62.0) {
                             SCRATCH_SHADOW_CANDS.add(new EntityShadowCandidate(entity, sDistSq));
                         }
                     }
@@ -1195,7 +1553,10 @@ public final class Mc263ShaderRuntime {
             boolean excludeLocalPlayerSelfShadow = localPlayerHoldingLight && mc.options.getCameraType().isFirstPerson();
             emitEntityShadowCasters(engine, mc, cx, cy, cz, partialTick, excludeLocalPlayerSelfShadow);
         }
+        lastProfileEntityCount = scannedEntities;
     }
+
+    private static int lastProfileEntityCount = 0;
 
     private static int appendDynamicLight(
             float[] buf,
@@ -1256,9 +1617,9 @@ public final class Mc263ShaderRuntime {
             return true;
         }
         if ("sea_lantern".equals(path) || "beacon".equals(path) || "conduit".equals(path)) {
-            outRgbPowerRadius[0] = 0.52f;
-            outRgbPowerRadius[1] = 0.94f;
-            outRgbPowerRadius[2] = 1.00f;
+            outRgbPowerRadius[0] = 1.00f;
+            outRgbPowerRadius[1] = 0.89f;
+            outRgbPowerRadius[2] = 0.77f;
             outRgbPowerRadius[3] = 21.0f;
             outRgbPowerRadius[4] = 0.48f;
             return true;
@@ -1329,12 +1690,19 @@ public final class Mc263ShaderRuntime {
             return;
         }
 
-        boolean isBoat = entity instanceof AbstractBoat;
-        double waterSurfY = probeWaterSurfaceY(level, entity, ex, ey, ez, isBoat, SCRATCH_BLOCK_POS);
-        boolean inWater = !Double.isNaN(waterSurfY);
-
         UUID id = entity.getUUID();
         EntityWaterState st = ENTITY_WATER_STATES.get(id);
+        boolean isBoat = entity instanceof AbstractBoat;
+        if (st == null && !isBoat && !entity.isInWater()
+                && entity.getDeltaMovement().y >= -0.05) {
+            return;
+        }
+        double waterSurfY = probeWaterSurfaceY(level, entity, ex, ey, ez, isBoat, SCRATCH_BLOCK_POS);
+        boolean inWater = !Double.isNaN(waterSurfY);
+        if (st == null && !inWater) {
+            return;
+        }
+
         boolean firstSeen = (st == null);
         if (firstSeen) {
             st = new EntityWaterState();
@@ -1529,10 +1897,10 @@ public final class Mc263ShaderRuntime {
             if (!(entity instanceof LivingEntity living)) {
                 float yawRad = (float) Math.toRadians(entity.getYRot(partialTick));
                 float hx = Math.max(0.14f, w * 0.44f);
-                float hy = Math.max(0.12f, h * 0.46f);
+                float hy = Math.max(0.12f, h * 0.48f);
                 float hz = Math.max(0.14f, w * 0.44f);
                 count = appendArticulatedBox(
-                        buf, count, ex, ey + hy + 0.04, ez,
+                        buf, count, ex, ey + hy - 0.02, ez,
                         0.0f, 0.0f, 0.0f, hx, hy, hz, yawRad, 0.0f
                 );
                 continue;
@@ -1556,8 +1924,10 @@ public final class Mc263ShaderRuntime {
             boolean isSpider = entity instanceof Spider;
             boolean isCreeper = entity instanceof Creeper;
             boolean isQuadruped = entity instanceof Animal;
+            double edSq = (ex - cx) * (ex - cx) + (ey - cy) * (ey - cy) + (ez - cz) * (ez - cz);
 
             if (!isSpider && !isCreeper && !isQuadruped
+                    && edSq <= 24.0 * 24.0
                     && (h >= 1.25f || swimBlend > 0.1f) && w <= 1.55f
                     && count + 6 <= MAX_ENTITY_SHADOW_CASTERS) {
                 float entityScale = Math.max(0.45f, living.getScale());
@@ -1566,18 +1936,19 @@ public final class Mc263ShaderRuntime {
                         : (swimBlend > 0.1f ? Math.max(h, 1.80f * entityScale) : h);
                 float baseW = Math.min(Math.max(w, 0.45f * entityScale), 1.40f);
 
-                float legLen = baseH * 0.42f;
-                float torsoLen = baseH * 0.34f;
+                float legLen = baseH * 0.435f;
+                float torsoLen = baseH * 0.345f;
                 float headHy = baseH * 0.115f;
                 float headHx = Math.min(baseW * 0.34f, headHy * 1.05f);
                 float torsoHx = baseW * 0.34f;
                 float torsoHz = Math.max(0.11f, baseW * 0.18f);
                 float limbThick = Math.max(0.085f, torsoHx * 0.48f);
 
+                double baseEy = ey - 0.03;
                 double standHipY = sitting
-                        ? (ey + legLen * 0.55)
-                        : (crouching ? (ey + legLen * 0.82) : (ey + legLen));
-                double hipPivotY = Mth.lerp((double) swimBlend, standHipY, ey + 0.32);
+                        ? (baseEy + legLen * 0.55)
+                        : (crouching ? (baseEy + legLen * 0.82) : (baseEy + legLen));
+                double hipPivotY = Mth.lerp((double) swimBlend, standHipY, baseEy + 0.32);
                 float bodyPitch = Mth.lerp(
                         swimBlend,
                         crouching ? 0.50f : 0.0f,
@@ -1707,10 +2078,10 @@ public final class Mc263ShaderRuntime {
                 count = appendArticulatedBox(buf, count, ex, ey + hy * 0.75f, ez, -w * 0.36f, -hy * 0.2f, -legWave, w * 0.24f, hy * 0.55f, w * 0.34f, bodyYawRad, 0.0f);
             } else {
                 float hx = Math.max(0.14f, w * 0.44f);
-                float hy = Math.max(0.12f, h * 0.46f);
+                float hy = Math.max(0.12f, h * 0.48f);
                 float hz = Math.max(0.14f, w * 0.44f);
                 count = appendArticulatedBox(
-                        buf, count, ex, ey + hy + 0.04, ez,
+                        buf, count, ex, ey + hy - 0.02, ez,
                         0.0f, 0.0f, 0.0f, hx, hy, hz, bodyYawRad, 0.0f
                 );
             }

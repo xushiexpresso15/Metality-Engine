@@ -298,6 +298,22 @@ public final class MetalGpuDevice implements AutoCloseable {
         return ffm.queryUmaPressure(nativeCtx);
     }
 
+    public void pollNativeFrameStats(long[] out7) {
+        ffm.pollNativeFrameStats(nativeCtx, out7);
+    }
+
+    public void setPassProfileEnabled(boolean enabled) {
+        ffm.packSetPassProfileEnabled(enabled);
+    }
+
+    public void resetPassProfile() {
+        ffm.packResetPassProfile();
+    }
+
+    public void dumpPassProfile(String label) {
+        ffm.packDumpPassProfile(label);
+    }
+
     @Override
     public void close() {
         if (frameOpen) {

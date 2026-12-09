@@ -8,6 +8,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.IntBuffer;
 import java.util.Objects;
+import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.util.shaderc.Shaderc;
 
 /**
@@ -30,8 +31,25 @@ public final class LwjglShadercSpvcTranspiler implements GlslSpirvTranspilerSpi 
             String preprocessedGlsl,
             boolean stripDiscardForSolidHsr
     ) {
+        return transpileLegacyGlslToMsl(
+                shaderLabel,
+                stage,
+                preprocessedGlsl,
+                stripDiscardForSolidHsr,
+                stage == ShaderStage.FRAGMENT
+        );
+    }
+
+    @Override
+    public TranspiledMsl transpileLegacyGlslToMsl(
+            String shaderLabel,
+            ShaderStage stage,
+            String preprocessedGlsl,
+            boolean stripDiscardForSolidHsr,
+            boolean enableRelaxedFp16
+    ) {
         int[] rawWords = compileGlslToSpirvWords(shaderLabel, stage, preprocessedGlsl);
-        boolean injectFp16 = (stage == ShaderStage.FRAGMENT);
+        boolean injectFp16 = enableRelaxedFp16 && (stage == ShaderStage.FRAGMENT);
         MetalityFFM.SpirvOptimizeResult opt = gpuDevice.ffm().spirvOptimizeForAppleGpu(rawWords, injectFp16);
 
         int[] optWords = opt.optimizedWords();
@@ -61,6 +79,9 @@ public final class LwjglShadercSpvcTranspiler implements GlslSpirvTranspilerSpi 
         long compiler = Shaderc.shaderc_compiler_initialize();
         long options = Shaderc.shaderc_compile_options_initialize();
         long result = 0L;
+        ByteBuffer srcBuf = null;
+        ByteBuffer labelBuf = null;
+        ByteBuffer entryBuf = null;
         try {
             Shaderc.shaderc_compile_options_set_target_env(
                     options, Shaderc.shaderc_target_env_vulkan, Shaderc.shaderc_env_version_vulkan_1_2);
@@ -70,7 +91,10 @@ public final class LwjglShadercSpvcTranspiler implements GlslSpirvTranspilerSpi 
             Shaderc.shaderc_compile_options_set_optimization_level(
                     options, Shaderc.shaderc_optimization_level_performance);
 
-            result = Shaderc.shaderc_compile_into_spv(compiler, source, shadercKind, label, "main", options);
+            srcBuf = MemoryUtil.memUTF8(source, false);
+            labelBuf = MemoryUtil.memUTF8(label, true);
+            entryBuf = MemoryUtil.memUTF8("main", true);
+            result = Shaderc.shaderc_compile_into_spv(compiler, srcBuf, shadercKind, labelBuf, entryBuf, options);
             if (result == 0L || Shaderc.shaderc_result_get_compilation_status(result)
                     != Shaderc.shaderc_compilation_status_success) {
                 String err = result != 0L ? Shaderc.shaderc_result_get_error_message(result) : "null shaderc result";
@@ -82,6 +106,9 @@ public final class LwjglShadercSpvcTranspiler implements GlslSpirvTranspilerSpi 
             ints.get(words);
             return words;
         } finally {
+            if (srcBuf != null) MemoryUtil.memFree(srcBuf);
+            if (labelBuf != null) MemoryUtil.memFree(labelBuf);
+            if (entryBuf != null) MemoryUtil.memFree(entryBuf);
             if (result != 0L) {
                 Shaderc.shaderc_result_release(result);
             }

@@ -4,6 +4,7 @@ build/
 mod/build/
 mod/.gradle/
 mod/logs/
+mod/run/
 out/
 
 # CMake & C++ Native Build

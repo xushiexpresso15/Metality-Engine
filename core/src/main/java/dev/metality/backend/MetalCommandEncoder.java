@@ -12,6 +12,9 @@ import java.nio.ByteBuffer;
 public final class MetalCommandEncoder {
 
     private final MetalGpuDevice device;
+    private final Arena scratchArena = Arena.ofAuto();
+    private final MemorySegment rpInfoScratch = scratchArena.allocate(MetalityFFM.RENDER_PASS_BEGIN_LAYOUT);
+    private final MemorySegment mrtInfoScratch = scratchArena.allocate(MetalityFFM.MRT_RENDER_PASS_BEGIN_LAYOUT);
 
     public MetalCommandEncoder(MetalGpuDevice device) {
         this.device = device;
@@ -26,37 +29,35 @@ public final class MetalCommandEncoder {
             boolean storeDepth
     ) {
         device.ensureFrameStarted();
-        try (Arena temp = Arena.ofConfined()) {
-            MemorySegment info = temp.allocate(MetalityFFM.RENDER_PASS_BEGIN_LAYOUT);
-            info.set(ValueLayout.JAVA_LONG, 0, colorTarget != null ? colorTarget.handle() : 0L);
-            info.set(ValueLayout.JAVA_LONG, 8, depthTarget != null ? depthTarget.handle() : 0L);
+        MemorySegment info = rpInfoScratch;
+        info.set(ValueLayout.JAVA_LONG, 0, colorTarget != null ? colorTarget.handle() : 0L);
+        info.set(ValueLayout.JAVA_LONG, 8, depthTarget != null ? depthTarget.handle() : 0L);
 
-            if (clearRgba != null && clearRgba.length == 4) {
-                info.set(ValueLayout.JAVA_FLOAT, 16, clearRgba[0]);
-                info.set(ValueLayout.JAVA_FLOAT, 20, clearRgba[1]);
-                info.set(ValueLayout.JAVA_FLOAT, 24, clearRgba[2]);
-                info.set(ValueLayout.JAVA_FLOAT, 28, clearRgba[3]);
-                info.set(ValueLayout.JAVA_BYTE, 40, (byte) 1);
-            } else {
-                info.set(ValueLayout.JAVA_BYTE, 40, (byte) 0);
-            }
-
-            if (clearDepth != null) {
-                info.set(ValueLayout.JAVA_DOUBLE, 32, clearDepth);
-                info.set(ValueLayout.JAVA_BYTE, 41, (byte) 1);
-            } else {
-                info.set(ValueLayout.JAVA_BYTE, 41, (byte) 0);
-            }
-
-            info.set(ValueLayout.JAVA_BYTE, 42, (byte) (storeColor ? 1 : 0));
-            info.set(ValueLayout.JAVA_BYTE, 43, (byte) (storeDepth ? 1 : 0));
-
-            boolean started = device.ffm().cmdBeginRenderPass(device.nativeContext(), info);
-            if (!started) {
-                throw new IllegalStateException("Failed to begin Metal RenderPass!");
-            }
-            return new MetalRenderPass(device);
+        if (clearRgba != null && clearRgba.length == 4) {
+            info.set(ValueLayout.JAVA_FLOAT, 16, clearRgba[0]);
+            info.set(ValueLayout.JAVA_FLOAT, 20, clearRgba[1]);
+            info.set(ValueLayout.JAVA_FLOAT, 24, clearRgba[2]);
+            info.set(ValueLayout.JAVA_FLOAT, 28, clearRgba[3]);
+            info.set(ValueLayout.JAVA_BYTE, 40, (byte) 1);
+        } else {
+            info.set(ValueLayout.JAVA_BYTE, 40, (byte) 0);
         }
+
+        if (clearDepth != null) {
+            info.set(ValueLayout.JAVA_DOUBLE, 32, clearDepth);
+            info.set(ValueLayout.JAVA_BYTE, 41, (byte) 1);
+        } else {
+            info.set(ValueLayout.JAVA_BYTE, 41, (byte) 0);
+        }
+
+        info.set(ValueLayout.JAVA_BYTE, 42, (byte) (storeColor ? 1 : 0));
+        info.set(ValueLayout.JAVA_BYTE, 43, (byte) (storeDepth ? 1 : 0));
+
+        boolean started = device.ffm().cmdBeginRenderPass(device.nativeContext(), info);
+        if (!started) {
+            throw new IllegalStateException("Failed to begin Metal RenderPass!");
+        }
+        return new MetalRenderPass(device);
     }
 
     public MetalRenderPass beginMrtRenderPass(
@@ -68,10 +69,10 @@ public final class MetalCommandEncoder {
             boolean storeDepth
     ) {
         device.ensureFrameStarted();
-        try (Arena temp = Arena.ofConfined()) {
-            MemorySegment info = temp.allocate(MetalityFFM.MRT_RENDER_PASS_BEGIN_LAYOUT);
-            int colorCount = Math.min(colorTargets != null ? colorTargets.length : 0, 4);
-            for (int i = 0; i < colorCount; ++i) {
+        MemorySegment info = mrtInfoScratch;
+        int colorCount = Math.min(colorTargets != null ? colorTargets.length : 0, 4);
+        for (int i = 0; i < 4; ++i) {
+            if (i < colorCount) {
                 info.set(ValueLayout.JAVA_LONG, (long) i * 8L, colorTargets[i] != null ? colorTargets[i].handle() : 0L);
                 float[] rgba = (clearRgbas != null && i < clearRgbas.length) ? clearRgbas[i] : null;
                 if (rgba != null && rgba.length == 4) {
@@ -86,23 +87,32 @@ public final class MetalCommandEncoder {
                 }
                 boolean store = storeColors == null || i >= storeColors.length || storeColors[i];
                 info.set(ValueLayout.JAVA_BYTE, 116L + i, (byte) (store ? 1 : 0));
-            }
-            info.set(ValueLayout.JAVA_LONG, 32L, depthTarget != null ? depthTarget.handle() : 0L);
-            if (clearDepth != null) {
-                info.set(ValueLayout.JAVA_DOUBLE, 104L, clearDepth);
-                info.set(ValueLayout.JAVA_BYTE, 121L, (byte) 1);
             } else {
-                info.set(ValueLayout.JAVA_BYTE, 121L, (byte) 0);
+                info.set(ValueLayout.JAVA_LONG, (long) i * 8L, 0L);
+                info.set(ValueLayout.JAVA_BYTE, 112L + i, (byte) 0);
+                info.set(ValueLayout.JAVA_BYTE, 116L + i, (byte) 0);
             }
-            info.set(ValueLayout.JAVA_BYTE, 120L, (byte) colorCount);
-            info.set(ValueLayout.JAVA_BYTE, 122L, (byte) (storeDepth ? 1 : 0));
-
-            boolean started = device.ffm().cmdBeginRenderPassMrt(device.nativeContext(), info);
-            if (!started) {
-                throw new IllegalStateException("Failed to begin Metal MRT RenderPass!");
-            }
-            return new MetalRenderPass(device);
         }
+        info.set(ValueLayout.JAVA_LONG, 32L, depthTarget != null ? depthTarget.handle() : 0L);
+        if (clearDepth != null) {
+            info.set(ValueLayout.JAVA_DOUBLE, 104L, clearDepth);
+            info.set(ValueLayout.JAVA_BYTE, 121L, (byte) 1);
+        } else {
+            info.set(ValueLayout.JAVA_BYTE, 121L, (byte) 0);
+        }
+        info.set(ValueLayout.JAVA_BYTE, 120L, (byte) colorCount);
+        info.set(ValueLayout.JAVA_BYTE, 122L, (byte) (storeDepth ? 1 : 0));
+
+        boolean started = device.ffm().cmdBeginRenderPassMrt(device.nativeContext(), info);
+        if (!started) {
+            throw new IllegalStateException("Failed to begin Metal MRT RenderPass!");
+        }
+        return new MetalRenderPass(device);
+    }
+
+    public MetalRenderPass wrapExternalRenderPass() {
+        device.ensureFrameStarted();
+        return new MetalRenderPass(device, true);
     }
 
     public void clearColorAndDepth(

@@ -36,6 +36,10 @@ MTLPixelFormat to_mtl_pixel_format(MetalityPixelFormat fmt) {
             return MTLPixelFormatRGBA32Float;
         case METALITY_FORMAT_RGBA16_SINT:
             return MTLPixelFormatRGBA16Sint;
+        case METALITY_FORMAT_RGBA8_SNORM:
+            return MTLPixelFormatRGBA8Snorm;
+        case METALITY_FORMAT_RG8_UNORM:
+            return MTLPixelFormatRG8Unorm;
     }
     return MTLPixelFormatRGBA8Unorm;
 }

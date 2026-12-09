@@ -7,19 +7,26 @@ import dev.metality.api.material.RenderLayerKind;
 import dev.metality.backend.MetalGpuDevice;
 import dev.metality.impl.DefaultBlockMaterialRegistry;
 import dev.metality.impl.DefaultMetalityEngine;
+import dev.metality.raytracing.HardwareRayTracingScene;
 import dev.metality.terrain.ChunkMeshingScratch;
 import dev.metality.terrain.MetalityTerrainRenderer;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.BiomeColors;
 import net.minecraft.client.renderer.chunk.RenderSectionRegion;
 import net.minecraft.core.BlockPos;
@@ -28,8 +35,16 @@ import net.minecraft.core.SectionPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.tags.FluidTags;
 import net.minecraft.util.Mth;
+import net.minecraft.client.renderer.block.BlockAndTintGetter;
+import net.minecraft.world.level.BlockGetter;
+import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.EmptyBlockGetter;
 import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.LevelChunkSection;
+import net.minecraft.world.level.chunk.status.ChunkStatus;
+import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.block.RenderShape;
 import net.minecraft.world.level.block.StairBlock;
 import net.minecraft.world.level.block.state.BlockState;
@@ -79,14 +94,53 @@ public final class Mc263ChunkAdapter {
     private static final MemorySegment PERSISTENT_PALETTE_BUFFER =
             Arena.ofAuto().allocate(65_536L * 18L, 8L);
     private static volatile int[] stateIdToMaterialCache = new int[INITIAL_STATE_CACHE_CAP];
+    private static volatile int[] stateIdToIrisBlockIdCache = new int[INITIAL_STATE_CACHE_CAP];
+    private static volatile Map<String, Integer> cachedIrisBlockMapRef = null;
     // Packed per-BlockState rawId tint cache: 0=unset, bits[24..27]=TINT_KIND_*, bits[0..23]=0xBBGGRR (when FIXED_BGR)
     private static volatile int[] stateTintPackedCache = new int[INITIAL_STATE_CACHE_CAP];
+    // Per-BlockState heightmap class cache: 0=unset, 1=ignore, 2=solid roof, 3=leaves, 4=bottom-only slab/stair
+    private static volatile byte[] heightmapBlockClassCache = new byte[INITIAL_STATE_CACHE_CAP];
     private static volatile long cachedPaletteVersion = -1L;
     private static volatile long bakedPaletteVersion = -1L;
     private static volatile int bakedPaletteSize = 0;
 
+    private static final ConcurrentHashMap<Long, Long> SYNCED_SECTION_EPOCHS = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Long, Long> SYNCED_CHUNK_HMAP_EPOCHS = new ConcurrentHashMap<>();
+    private static final ConcurrentLinkedQueue<Long> DIRTY_HMAP_CHUNKS = new ConcurrentLinkedQueue<>();
+    private static final ThreadLocal<short[]> HMAP_SCRATCH = ThreadLocal.withInitial(() -> new short[256]);
+    private static final ThreadLocal<BlockState[]> BULK_STATES_SCRATCH = ThreadLocal.withInitial(() -> new BlockState[18 * 18 * 18]);
+
+    private static final int[][] SPIRAL_OFFSETS_16 = buildSpiralOffsets(16);
+    private static final int[][] SPIRAL_OFFSETS_7 = buildSpiralOffsets(7);
+
+    private static long lastSweepEpoch = -1L;
+    private static int lastSweepCamCx = Integer.MIN_VALUE;
+    private static int lastSweepCamCy = Integer.MIN_VALUE;
+    private static int lastSweepCamCz = Integer.MIN_VALUE;
+    private static int hmapSweepIdx = 0;
+    private static int bvhSweepIdx = 0;
+    private static boolean hmapSweepDone = false;
+    private static boolean bvhSweepDone = false;
+    private static int fastBurstFramesRemaining = 12;
+
     static {
         Arrays.fill(stateIdToMaterialCache, -1);
+    }
+
+    private static int[][] buildSpiralOffsets(int radius) {
+        List<int[]> list = new ArrayList<>((2 * radius + 1) * (2 * radius + 1));
+        for (int dz = -radius; dz <= radius; ++dz) {
+            for (int dx = -radius; dx <= radius; ++dx) {
+                list.add(new int[]{dx, dz, dx * dx + dz * dz});
+            }
+        }
+        list.sort(Comparator.comparingInt((int[] a) -> a[2]).thenComparingInt(a -> Math.abs(a[0]) + Math.abs(a[1])));
+        int[][] out = new int[list.size()][2];
+        for (int i = 0; i < list.size(); ++i) {
+            out[i][0] = list.get(i)[0];
+            out[i][1] = list.get(i)[1];
+        }
+        return out;
     }
 
     private Mc263ChunkAdapter() {}
@@ -111,6 +165,20 @@ public final class Mc263ChunkAdapter {
     }
 
     public static void onSectionRemoved(int secX, int secY, int secZ) {
+        removeSectionInternal(secX, secY, secZ, true);
+    }
+
+    public static void onSectionUnloaded(int secX, int secY, int secZ) {
+        removeSectionInternal(secX, secY, secZ, false);
+    }
+
+    private static void removeSectionInternal(int secX, int secY, int secZ, boolean markHeightmapDirty) {
+        SYNCED_SECTION_EPOCHS.remove(SectionPos.asLong(secX, secY, secZ));
+        if (markHeightmapDirty) {
+            long cKey = ChunkPos.pack(secX, secZ);
+            SYNCED_CHUNK_HMAP_EPOCHS.remove(cKey);
+            DIRTY_HMAP_CHUNKS.add(cKey);
+        }
         MetalGpuDevice dev = MetalGpuDevice.getInstance();
         if (dev != null) {
             MetalityTerrainRenderer terrain = dev.terrainRendererIfCreated();
@@ -129,7 +197,52 @@ public final class Mc263ChunkAdapter {
         }
     }
 
+    public static void onChunkReplaced(int chunkX, int chunkZ) {
+        long cKey = ChunkPos.pack(chunkX, chunkZ);
+        SYNCED_CHUNK_HMAP_EPOCHS.remove(cKey);
+        DIRTY_HMAP_CHUNKS.add(cKey);
+        ClientLevel level = Minecraft.getInstance().level;
+        int minSecY = (level != null) ? level.getMinSectionY() : -4;
+        int maxSecY = (level != null) ? (minSecY + Math.max(1, level.getSectionsCount()) - 1) : 20;
+        for (int sy = minSecY; sy <= maxSecY; ++sy) {
+            SYNCED_SECTION_EPOCHS.remove(SectionPos.asLong(chunkX, sy, chunkZ));
+        }
+        bvhSweepIdx = 0;
+        bvhSweepDone = false;
+        hmapSweepIdx = 0;
+        hmapSweepDone = false;
+    }
+
+    public static void onChunkUnloaded(int chunkX, int chunkZ) {
+        SYNCED_CHUNK_HMAP_EPOCHS.remove(ChunkPos.pack(chunkX, chunkZ));
+        HardwareRayTracingScene rt = resolveRayTracingScene(MetalGpuDevice.getInstance());
+        if (rt != null) {
+            rt.removeChunkHeightmap(chunkX, chunkZ);
+        }
+    }
+
+    private static HardwareRayTracingScene resolveRayTracingScene(MetalGpuDevice device) {
+        if (device != null) {
+            HardwareRayTracingScene rt = device.rayTracingSceneIfCreated();
+            if (rt != null) {
+                return rt;
+            }
+        }
+        if (MetalityApi.isAvailable() && MetalityApi.get() instanceof DefaultMetalityEngine def) {
+            return def.nativeRayTracingScene();
+        }
+        return null;
+    }
+
     private static void clearAllSectionsLocked() {
+        SYNCED_SECTION_EPOCHS.clear();
+        SYNCED_CHUNK_HMAP_EPOCHS.clear();
+        DIRTY_HMAP_CHUNKS.clear();
+        hmapSweepIdx = 0;
+        bvhSweepIdx = 0;
+        hmapSweepDone = false;
+        bvhSweepDone = false;
+        fastBurstFramesRemaining = 12;
         if (MetalityApi.isAvailable() && MetalityApi.get() instanceof DefaultMetalityEngine def) {
             def.nativeRayTracingScene().clearAllSections();
         }
@@ -152,7 +265,7 @@ public final class Mc263ChunkAdapter {
                 .roughness(0.04f).indexOfRefraction(1.333f).build());
         registry.register(BlockMaterialDescriptor.builder("minecraft:lava")
                 .allFacesSprite(2).layer(RenderLayerKind.SOLID)
-                .opaqueFullCube(true).waveTag(4).emissiveLevel(15)
+                .opaqueFullCube(false).waveTag(4).emissiveLevel(15)
                 .roughness(0.45f).build());
         registry.register(BlockMaterialDescriptor.builder("minecraft:glass")
                 .allFacesSprite(3).layer(RenderLayerKind.TRANSLUCENT)
@@ -240,39 +353,9 @@ public final class Mc263ChunkAdapter {
 
                     if (px >= 1 && px <= 16 && py >= 1 && py <= 16 && pz >= 1 && pz <= 16) {
                         int innerIdx = ((py - 1) * 16 + (pz - 1)) * 16 + (px - 1);
-                        int bgrTint = 0xFFFFFF;
-                        if (matId != BlockMaterialRegistry.AIR_MATERIAL_ID) {
-                            int packedTint = resolveBlockTintPackedFast(state, region, mutablePos);
-                            int tintKind = packedTint >>> 24;
-                            if (tintKind == TINT_KIND_FIXED_BGR) {
-                                bgrTint = packedTint & 0xFFFFFF;
-                            } else {
-                                // Coarse 4x4 XZ biome grid (at most 16 BiomeColors calls/section instead of 4,096)
-                                int cellX = (px - 1) >> 2;
-                                int cellZ = (pz - 1) >> 2;
-                                int cellIdx = (cellZ << 2) | cellX;
-                                int[] cacheArr = (tintKind == TINT_KIND_WATER_BIOME)
-                                        ? biomeScratch.waterBgr
-                                        : ((tintKind == TINT_KIND_GRASS_BIOME)
-                                                ? biomeScratch.grassBgr
-                                                : biomeScratch.foliageBgr);
-                                int cachedBgr = cacheArr[cellIdx];
-                                if (cachedBgr < 0) {
-                                    biomeSamplePos.set(baseX + (cellX << 2) + 2, wy, baseZ + (cellZ << 2) + 2);
-                                    int rgb;
-                                    if (tintKind == TINT_KIND_WATER_BIOME) {
-                                        rgb = BiomeColors.getAverageWaterColor(region, biomeSamplePos) & 0xFFFFFF;
-                                    } else if (tintKind == TINT_KIND_GRASS_BIOME) {
-                                        rgb = BiomeColors.getAverageGrassColor(region, biomeSamplePos) & 0xFFFFFF;
-                                    } else {
-                                        rgb = BiomeColors.getAverageFoliageColor(region, biomeSamplePos) & 0xFFFFFF;
-                                    }
-                                    cachedBgr = rgbToBgr24(rgb);
-                                    cacheArr[cellIdx] = cachedBgr;
-                                }
-                                bgrTint = cachedBgr;
-                            }
-                        }
+                        int bgrTint = (matId != BlockMaterialRegistry.AIR_MATERIAL_ID)
+                                ? sampleBlockTintBgr(state, region, mutablePos, biomeScratch, baseX, wy, baseZ, px - 1, pz - 1, biomeSamplePos)
+                                : 0xFFFFFF;
                         tintSeg.set(ValueLayout.JAVA_INT, innerIdx * 4L, bgrTint);
                     }
                 }
@@ -287,6 +370,7 @@ public final class Mc263ChunkAdapter {
 
         if (!anyNonAir) {
             onSectionRemoved(sectionPos.x(), sectionPos.y(), sectionPos.z());
+            SYNCED_SECTION_EPOCHS.put(sectionPos.asLong(), startEpoch);
             return;
         }
 
@@ -302,24 +386,517 @@ public final class Mc263ChunkAdapter {
                 return;
             }
             // Upload directly to HardwareRayTracingScene (bypasses unused 256MB MetalityTerrainRenderer pool & global sectionLock)
-            var rt = device.rayTracingSceneIfCreated();
-            if (rt == null && MetalityApi.isAvailable() && MetalityApi.get() instanceof DefaultMetalityEngine def) {
-                rt = def.nativeRayTracingScene();
-            }
+            HardwareRayTracingScene rt = resolveRayTracingScene(device);
             if (rt != null) {
                 rt.updateSectionQuads(sectionPos.x(), sectionPos.y(), sectionPos.z(), scratch);
+                SYNCED_SECTION_EPOCHS.put(sectionPos.asLong(), startEpoch);
+                long chunkKey = ChunkPos.pack(sectionPos.x(), sectionPos.z());
+                SYNCED_CHUNK_HMAP_EPOCHS.remove(chunkKey);
+                DIRTY_HMAP_CHUNKS.add(chunkKey);
                 if (LEVEL_EPOCH.get() != startEpoch || ACTIVE_LEVEL_REF.get() != currentLevel) {
                     rt.removeSection(sectionPos.x(), sectionPos.y(), sectionPos.z());
+                    SYNCED_SECTION_EPOCHS.remove(sectionPos.asLong());
                 }
             }
         }
+    }
+
+    /**
+     * 每幀在渲染執行緒於低預算內補齊視錐與距離之外尚未被 Vanilla 編譯的 Loaded Chunk Heightmap
+     * 及 3D BVH/CSM 遮擋區段，防止地底洞窟與建築後方因 SectionOcclusionGraph 未送網格而產生穿透天光與漏光。
+     */
+    public static void pumpMissingWorldOccluders(
+            MetalGpuDevice device,
+            ClientLevel level,
+            double camX,
+            double camY,
+            double camZ,
+            float keyDirX,
+            float keyDirY,
+            float keyDirZ
+    ) {
+        if (device == null || level == null) {
+            return;
+        }
+        HardwareRayTracingScene rt = resolveRayTracingScene(device);
+        if (rt == null) {
+            return;
+        }
+        syncClientLevel(level);
+        long epoch = LEVEL_EPOCH.get();
+        DefaultBlockMaterialRegistry registry = resolveMaterialRegistry();
+        if (registry == null) {
+            return;
+        }
+        ensureVanillaPresetsRegistered(registry);
+
+        int camCx = Math.floorDiv(Mth.floor(camX), 16);
+        int camCy = Math.floorDiv(Mth.floor(camY), 16);
+        int camCz = Math.floorDiv(Mth.floor(camZ), 16);
+        if (epoch != lastSweepEpoch || camCx != lastSweepCamCx || camCy != lastSweepCamCy || camCz != lastSweepCamCz) {
+            lastSweepEpoch = epoch;
+            lastSweepCamCx = camCx;
+            lastSweepCamCy = camCy;
+            lastSweepCamCz = camCz;
+            hmapSweepIdx = 0;
+            bvhSweepIdx = 0;
+            hmapSweepDone = false;
+            bvhSweepDone = false;
+        }
+
+        // Pass A: Drain dirty heightmap queue from recent section edits/removals (max 24/frame)
+        int dirtyUploaded = 0;
+        while (dirtyUploaded < 24) {
+            Long keyObj = DIRTY_HMAP_CHUNKS.poll();
+            if (keyObj == null) {
+                break;
+            }
+            long cKey = keyObj;
+            if (Long.valueOf(epoch).equals(SYNCED_CHUNK_HMAP_EPOCHS.get(cKey))) {
+                continue;
+            }
+            int cx = ChunkPos.getX(cKey);
+            int cz = ChunkPos.getZ(cKey);
+            if (Math.abs(cx - camCx) > 16 || Math.abs(cz - camCz) > 16) {
+                continue;
+            }
+            LevelChunk chunk = level.getChunkSource().getChunk(cx, cz, ChunkStatus.FULL, false);
+            if (chunk != null) {
+                uploadChunkHeightmap(rt, level, chunk, epoch);
+                ++dirtyUploaded;
+            }
+        }
+
+        // Pass B: Spiral radius-16 (512x512) authoritative chunk heightmap sweep (max 24/frame)
+        int hmapUploaded = 0;
+        while (!hmapSweepDone && hmapUploaded < 24 && hmapSweepIdx < SPIRAL_OFFSETS_16.length) {
+            int[] off = SPIRAL_OFFSETS_16[hmapSweepIdx++];
+            int cx = camCx + off[0];
+            int cz = camCz + off[1];
+            long cKey = ChunkPos.pack(cx, cz);
+            if (Long.valueOf(epoch).equals(SYNCED_CHUNK_HMAP_EPOCHS.get(cKey))) {
+                continue;
+            }
+            LevelChunk chunk = level.getChunkSource().getChunk(cx, cz, ChunkStatus.FULL, false);
+            if (chunk != null) {
+                uploadChunkHeightmap(rt, level, chunk, epoch);
+                ++hmapUploaded;
+            }
+        }
+        if (hmapSweepIdx >= SPIRAL_OFFSETS_16.length) {
+            hmapSweepDone = true;
+        }
+
+        // Pass C: Budgeted spiral radius-7 missing 3D BVH/CSM occluder sweep
+        if (!bvhSweepDone) {
+            boolean burst = (fastBurstFramesRemaining > 0);
+            if (burst) {
+                --fastBurstFramesRemaining;
+            }
+            int maxSections = burst ? 16 : 6;
+            long maxNanos = burst ? 1_500_000L : 450_000L;
+            long tStart = System.nanoTime();
+            int compiledCount = 0;
+            int minSecY = level.getMinSectionY();
+
+            while (bvhSweepIdx < SPIRAL_OFFSETS_7.length && compiledCount < maxSections
+                    && (System.nanoTime() - tStart) < maxNanos) {
+                int[] off = SPIRAL_OFFSETS_7[bvhSweepIdx];
+                int dx = off[0];
+                int dz = off[1];
+                int cheb = Math.max(Math.abs(dx), Math.abs(dz));
+                if (cheb > 6 && (dx * keyDirX + dz * keyDirZ) < -1.0f) {
+                    ++bvhSweepIdx;
+                    continue;
+                }
+                int cx = camCx + dx;
+                int cz = camCz + dz;
+                LevelChunk chunk = level.getChunkSource().getChunk(cx, cz, ChunkStatus.FULL, false);
+                if (chunk == null) {
+                    ++bvhSweepIdx;
+                    continue;
+                }
+                LevelChunkSection[] secs = chunk.getSections();
+                int highestNonEmpty = secs.length - 1;
+                while (highestNonEmpty >= 0 && (secs[highestNonEmpty] == null || secs[highestNonEmpty].hasOnlyAir())) {
+                    --highestNonEmpty;
+                }
+                if (highestNonEmpty < 0) {
+                    ++bvhSweepIdx;
+                    continue;
+                }
+                int topSecY = minSecY + highestNonEmpty;
+                int startSecY = (cheb <= 3) ? minSecY : Math.max(minSecY, camCy - 6);
+                boolean chunkComplete = true;
+                for (int sy = startSecY; sy <= topSecY; ++sy) {
+                    int secIdx = sy - minSecY;
+                    if (secIdx < 0 || secIdx >= secs.length) {
+                        continue;
+                    }
+                    LevelChunkSection sec = secs[secIdx];
+                    if (sec == null || sec.hasOnlyAir()) {
+                        continue;
+                    }
+                    long secKey = SectionPos.asLong(cx, sy, cz);
+                    if (Long.valueOf(epoch).equals(SYNCED_SECTION_EPOCHS.get(secKey))) {
+                        continue;
+                    }
+                    if (compiledCount >= maxSections || (System.nanoTime() - tStart) >= maxNanos) {
+                        chunkComplete = false;
+                        break;
+                    }
+                    if (!compileMissingSectionFromLevel(device, rt, registry, level, chunk, cx, sy, cz, epoch)) {
+                        // Missing cardinal neighbor chunks: skip cleanly this chunk and revisit after chunks arrive
+                        break;
+                    }
+                    ++compiledCount;
+                }
+                if (!chunkComplete) {
+                    break;
+                }
+                ++bvhSweepIdx;
+            }
+            if (bvhSweepIdx >= SPIRAL_OFFSETS_7.length) {
+                bvhSweepDone = true;
+            }
+        }
+    }
+
+    private static void uploadChunkHeightmap(
+            HardwareRayTracingScene rt,
+            ClientLevel level,
+            LevelChunk chunk,
+            long epoch
+    ) {
+        short[] hmap = HMAP_SCRATCH.get();
+        LevelChunkSection[] sections = chunk.getSections();
+        int minSecY = level.getMinSectionY();
+        int highestNonEmptySec = sections.length - 1;
+        while (highestNonEmptySec >= 0 && (sections[highestNonEmptySec] == null || sections[highestNonEmptySec].hasOnlyAir())) {
+            --highestNonEmptySec;
+        }
+        int cx = chunk.getPos().x();
+        int cz = chunk.getPos().z();
+        if (highestNonEmptySec < 0) {
+            Arrays.fill(hmap, (short) 0);
+            rt.setChunkHeightmap(cx, cz, hmap);
+            SYNCED_CHUNK_HMAP_EPOCHS.put(ChunkPos.pack(cx, cz), epoch);
+            return;
+        }
+
+        int minY = minSecY * 16;
+        int highestPossibleY = (minSecY + highestNonEmptySec) * 16 + 15;
+        int maxY = (minSecY + sections.length) * 16 - 1;
+
+        boolean heightmapPrimed = false;
+        for (int lz = 0; lz < 16 && !heightmapPrimed; ++lz) {
+            for (int lx = 0; lx < 16; ++lx) {
+                int rawSurf = Math.max(
+                        chunk.getHeight(Heightmap.Types.WORLD_SURFACE, lx, lz),
+                        chunk.getHeight(Heightmap.Types.MOTION_BLOCKING, lx, lz)
+                );
+                if (rawSurf >= minY) {
+                    heightmapPrimed = true;
+                    break;
+                }
+            }
+        }
+
+        for (int lz = 0; lz < 16; ++lz) {
+            int rowBase = lz << 4;
+            for (int lx = 0; lx < 16; ++lx) {
+                int startY;
+                if (heightmapPrimed) {
+                    int rawSurf = Math.max(
+                            chunk.getHeight(Heightmap.Types.WORLD_SURFACE, lx, lz),
+                            chunk.getHeight(Heightmap.Types.MOTION_BLOCKING, lx, lz)
+                    );
+                    startY = Mth.clamp(Math.min(rawSurf + 1, highestPossibleY), minY, maxY);
+                } else {
+                    startY = Mth.clamp(highestPossibleY, minY, maxY);
+                }
+                int solidTopEnc = 0;
+                int leafTopEnc = 0;
+
+                for (int wy = startY; wy >= minY; --wy) {
+                    int secY = wy >> 4;
+                    int secIdx = secY - minSecY;
+                    if (secIdx < 0 || secIdx >= sections.length) {
+                        continue;
+                    }
+                    LevelChunkSection sec = sections[secIdx];
+                    if (sec == null || sec.hasOnlyAir()) {
+                        wy = secY << 4;
+                        continue;
+                    }
+                    BlockState bs = sec.getBlockState(lx, wy & 15, lz);
+                    int cls = classifyHeightmapBlockClassFast(bs);
+                    if (cls == 3) {
+                        int encLeaf = Mth.clamp((wy + 1) + 1024, 1, 4095);
+                        if (encLeaf > leafTopEnc) {
+                            leafTopEnc = encLeaf;
+                        }
+                    } else if (cls == 2) {
+                        solidTopEnc = Mth.clamp((wy + 1) + 1024, 1, 4095);
+                        break;
+                    } else if (cls == 4) {
+                        solidTopEnc = Mth.clamp(wy + 1024, 1, 4095);
+                        break;
+                    }
+                }
+
+                int packed = solidTopEnc;
+                if (solidTopEnc > 0 && leafTopEnc > solidTopEnc) {
+                    int delta = Mth.clamp(((leafTopEnc - solidTopEnc) + 1) >> 1, 1, 15);
+                    packed = solidTopEnc | (delta << 12);
+                }
+                hmap[rowBase + lx] = (short) packed;
+            }
+        }
+        rt.setChunkHeightmap(cx, cz, hmap);
+        SYNCED_CHUNK_HMAP_EPOCHS.put(ChunkPos.pack(cx, cz), epoch);
+    }
+
+    private static int classifyHeightmapBlockClassFast(BlockState state) {
+        if (state.isAir()) {
+            return 1;
+        }
+        int rawId = Block.getId(state);
+        byte[] cache = heightmapBlockClassCache;
+        if (rawId >= 0 && rawId < cache.length) {
+            byte hit = cache[rawId];
+            if (hit != 0) {
+                return hit;
+            }
+        }
+        byte cls = computeHeightmapBlockClass(state);
+        if (rawId >= 0) {
+            updateHeightmapBlockClassCache(rawId, cls);
+        }
+        return cls;
+    }
+
+    private static byte computeHeightmapBlockClass(BlockState state) {
+        if (state.getRenderShape() == RenderShape.INVISIBLE) {
+            return 1;
+        }
+        if (state.canOcclude() && state.isSolidRender()) {
+            return 2;
+        }
+        String path = BuiltInRegistries.BLOCK.getKey(state.getBlock()).getPath();
+        if ("tinted_glass".equals(path)) {
+            return 2;
+        }
+        if (path.contains("leaves") || "mangrove_roots".equals(path)) {
+            return 3;
+        }
+        if (!state.getFluidState().isEmpty() || classifyGlassSubtype(path) >= 0 || isPassThroughVegetation(path)) {
+            return 1;
+        }
+        VoxelShape visualShape = resolvePureVisualShape(state, EmptyBlockGetter.INSTANCE, BlockPos.ZERO);
+        int subBlockPacked = classifySubBlockPacked(state, path, visualShape);
+        int tag = (subBlockPacked >>> 4) & 0xF;
+        int sub = subBlockPacked & 0xF;
+        if ((tag == 15 && (sub & 4) != 0) || (tag == 14 && (sub == 4 || sub == 8 || sub == 9 || sub == 13))) {
+            return 2;
+        }
+        if ((tag == 15 && (sub & 4) == 0) || (tag == 14 && (sub == 3 || sub == 7 || sub == 10 || sub == 11))) {
+            return 4;
+        }
+        return 1;
+    }
+
+    private static synchronized void updateHeightmapBlockClassCache(int rawId, byte cls) {
+        if (rawId >= heightmapBlockClassCache.length) {
+            int newLen = Math.max(heightmapBlockClassCache.length * 2, rawId + 1024);
+            heightmapBlockClassCache = Arrays.copyOf(heightmapBlockClassCache, newLen);
+        }
+        heightmapBlockClassCache[rawId] = cls;
+    }
+
+    private static boolean compileMissingSectionFromLevel(
+            MetalGpuDevice device,
+            HardwareRayTracingScene rt,
+            DefaultBlockMaterialRegistry registry,
+            ClientLevel level,
+            LevelChunk centerChunk,
+            int secX,
+            int secY,
+            int secZ,
+            long epoch
+    ) {
+        long secKey = SectionPos.asLong(secX, secY, secZ);
+        var chunkSrc = level.getChunkSource();
+        LevelChunk cW = chunkSrc.getChunk(secX - 1, secZ, ChunkStatus.FULL, false);
+        LevelChunk cE = chunkSrc.getChunk(secX + 1, secZ, ChunkStatus.FULL, false);
+        LevelChunk cN = chunkSrc.getChunk(secX, secZ - 1, ChunkStatus.FULL, false);
+        LevelChunk cS = chunkSrc.getChunk(secX, secZ + 1, ChunkStatus.FULL, false);
+        if (cW == null || cE == null || cN == null || cS == null) {
+            return false;
+        }
+
+        int minSecY = level.getMinSectionY();
+        int secCount = level.getSectionsCount();
+        int secIdx = secY - minSecY;
+        if (secIdx < 0 || secIdx >= secCount) {
+            SYNCED_SECTION_EPOCHS.put(secKey, epoch);
+            return true;
+        }
+        LevelChunkSection centerSec = centerChunk.getSections()[secIdx];
+        if (centerSec == null || centerSec.hasOnlyAir()) {
+            SYNCED_SECTION_EPOCHS.put(secKey, epoch);
+            return true;
+        }
+
+        ChunkMeshingScratch scratch = THREAD_SCRATCH.get();
+        BiomeTintScratch biomeScratch = BIOME_TINT_SCRATCH.get();
+        biomeScratch.reset();
+        BlockPos.MutableBlockPos mutablePos = new BlockPos.MutableBlockPos();
+        BlockPos.MutableBlockPos biomeSamplePos = new BlockPos.MutableBlockPos();
+        BlockState airState = Blocks.AIR.defaultBlockState();
+        BlockState[] states18 = BULK_STATES_SCRATCH.get();
+
+        // Cache 3x3 chunk section references (corners optional -> air if unloaded)
+        LevelChunk[][] chunks3x3 = new LevelChunk[3][3];
+        chunks3x3[1][1] = centerChunk;
+        chunks3x3[1][0] = cW;
+        chunks3x3[1][2] = cE;
+        chunks3x3[0][1] = cN;
+        chunks3x3[2][1] = cS;
+        chunks3x3[0][0] = chunkSrc.getChunk(secX - 1, secZ - 1, ChunkStatus.FULL, false);
+        chunks3x3[0][2] = chunkSrc.getChunk(secX + 1, secZ - 1, ChunkStatus.FULL, false);
+        chunks3x3[2][0] = chunkSrc.getChunk(secX - 1, secZ + 1, ChunkStatus.FULL, false);
+        chunks3x3[2][2] = chunkSrc.getChunk(secX + 1, secZ + 1, ChunkStatus.FULL, false);
+
+        int baseX = secX << 4;
+        int baseY = secY << 4;
+        int baseZ = secZ << 4;
+        boolean anyNonAir = false;
+        MemorySegment matSeg = scratch.blockMaterialIds;
+        MemorySegment tintSeg = scratch.biomeTintRgb;
+
+        for (int py = 0; py < 18; ++py) {
+            int wy = baseY + py - 1;
+            int dySec = (py == 0) ? -1 : ((py == 17) ? 1 : 0);
+            int syIdx = (secY + dySec) - minSecY;
+            int ly = wy & 15;
+            boolean validSy = (syIdx >= 0 && syIdx < secCount);
+
+            for (int pz = 0; pz < 18; ++pz) {
+                int wz = baseZ + pz - 1;
+                int dzSec = (pz == 0) ? 0 : ((pz == 17) ? 2 : 1);
+                int lz = wz & 15;
+                int rowOffset = (py * 18 + pz) * 18;
+
+                for (int px = 0; px < 18; ++px) {
+                    int wx = baseX + px - 1;
+                    int dxSec = (px == 0) ? 0 : ((px == 17) ? 2 : 1);
+                    BlockState state = airState;
+                    if (validSy) {
+                        LevelChunk nbChunk = chunks3x3[dzSec][dxSec];
+                        if (nbChunk != null) {
+                            LevelChunkSection nbSec = nbChunk.getSections()[syIdx];
+                            if (nbSec != null && !nbSec.hasOnlyAir()) {
+                                state = nbSec.getBlockState(wx & 15, ly, lz);
+                            }
+                        }
+                    }
+                    mutablePos.set(wx, wy, wz);
+                    int matId = resolveBlockStateFast(registry, state, level, mutablePos);
+                    if (matId != BlockMaterialRegistry.AIR_MATERIAL_ID) {
+                        anyNonAir = true;
+                    }
+                    int pIdx = rowOffset + px;
+                    states18[pIdx] = state;
+                    matSeg.set(ValueLayout.JAVA_SHORT, pIdx * 2L, (short) matId);
+                }
+            }
+        }
+
+        if (!anyNonAir) {
+            SYNCED_SECTION_EPOCHS.put(secKey, epoch);
+            return true;
+        }
+
+        for (int py = 1; py <= 16; ++py) {
+            int wy = baseY + py - 1;
+            for (int pz = 1; pz <= 16; ++pz) {
+                int wz = baseZ + pz - 1;
+                int rowOffset = (py * 18 + pz) * 18;
+                int innerRow = ((py - 1) * 16 + (pz - 1)) * 16;
+                for (int px = 1; px <= 16; ++px) {
+                    int pIdx = rowOffset + px;
+                    int matId = Short.toUnsignedInt(matSeg.get(ValueLayout.JAVA_SHORT, pIdx * 2L));
+                    int bgrTint = 0xFFFFFF;
+                    if (matId != BlockMaterialRegistry.AIR_MATERIAL_ID) {
+                        mutablePos.set(baseX + px - 1, wy, wz);
+                        bgrTint = sampleBlockTintBgr(states18[pIdx], level, mutablePos, biomeScratch,
+                                baseX, wy, baseZ, px - 1, pz - 1, biomeSamplePos);
+                    }
+                    tintSeg.set(ValueLayout.JAVA_INT, (innerRow + (px - 1)) * 4L, bgrTint);
+                }
+            }
+        }
+
+        MemorySegment paletteSeg = ensureBakedPalette(registry);
+        scratch.bindPaletteRtGeometryOnly(paletteSeg, bakedPaletteSize);
+        boolean ok = device.ffm().meshChunkSectionNeon(scratch.inputStruct, scratch.outputStruct);
+        if (ok) {
+            if (scratch.solidQuadCount() + scratch.cutoutQuadCount() + scratch.translucentQuadCount() > 0) {
+                rt.updateSectionQuads(secX, secY, secZ, scratch);
+            }
+            SYNCED_SECTION_EPOCHS.put(secKey, epoch);
+        }
+        return true;
+    }
+
+    private static int sampleBlockTintBgr(
+            BlockState state,
+            BlockAndTintGetter tintGetter,
+            BlockPos pos,
+            BiomeTintScratch biomeScratch,
+            int baseX,
+            int wy,
+            int baseZ,
+            int innerX,
+            int innerZ,
+            BlockPos.MutableBlockPos biomeSamplePos
+    ) {
+        int packedTint = resolveBlockTintPackedFast(state, tintGetter, pos);
+        int tintKind = packedTint >>> 24;
+        if (tintKind == TINT_KIND_FIXED_BGR) {
+            return packedTint & 0xFFFFFF;
+        }
+        int cellX = innerX >> 2;
+        int cellZ = innerZ >> 2;
+        int cellIdx = (cellZ << 2) | cellX;
+        int[] cacheArr = (tintKind == TINT_KIND_WATER_BIOME)
+                ? biomeScratch.waterBgr
+                : ((tintKind == TINT_KIND_GRASS_BIOME)
+                        ? biomeScratch.grassBgr
+                        : biomeScratch.foliageBgr);
+        int cachedBgr = cacheArr[cellIdx];
+        if (cachedBgr < 0) {
+            biomeSamplePos.set(baseX + (cellX << 2) + 2, wy, baseZ + (cellZ << 2) + 2);
+            int rgb;
+            if (tintKind == TINT_KIND_WATER_BIOME) {
+                rgb = BiomeColors.getAverageWaterColor(tintGetter, biomeSamplePos) & 0xFFFFFF;
+            } else if (tintKind == TINT_KIND_GRASS_BIOME) {
+                rgb = BiomeColors.getAverageGrassColor(tintGetter, biomeSamplePos) & 0xFFFFFF;
+            } else {
+                rgb = BiomeColors.getAverageFoliageColor(tintGetter, biomeSamplePos) & 0xFFFFFF;
+            }
+            cachedBgr = rgbToBgr24(rgb);
+            cacheArr[cellIdx] = cachedBgr;
+        }
+        return cachedBgr;
     }
 
     private static int rgbToBgr24(int rgb) {
         return ((rgb & 0xFF) << 16) | (rgb & 0xFF00) | ((rgb >>> 16) & 0xFF);
     }
 
-    private static int resolveBlockTintPackedFast(BlockState state, RenderSectionRegion region, BlockPos pos) {
+    private static int resolveBlockTintPackedFast(BlockState state, BlockGetter region, BlockPos pos) {
         int rawId = Block.getId(state);
         int[] cache = stateTintPackedCache;
         if (rawId >= 0 && rawId < cache.length) {
@@ -335,7 +912,7 @@ public final class Mc263ChunkAdapter {
         return packed;
     }
 
-    private static int classifyBlockTintPacked(BlockState state, RenderSectionRegion region, BlockPos pos) {
+    private static int classifyBlockTintPacked(BlockState state, BlockGetter region, BlockPos pos) {
         FluidState fs = state.getFluidState();
         int emitLvl = state.getLightEmission();
         if (!fs.isEmpty() && (emitLvl == 0 || fs.is(FluidTags.LAVA))) {
@@ -383,7 +960,7 @@ public final class Mc263ChunkAdapter {
     private static int resolveBlockStateFast(
             DefaultBlockMaterialRegistry registry,
             BlockState state,
-            RenderSectionRegion region,
+            BlockGetter region,
             BlockPos pos
     ) {
         if (state.isAir() && state.getFluidState().isEmpty()) {
@@ -447,7 +1024,7 @@ public final class Mc263ChunkAdapter {
         boolean opaqueCube = !isInvisibleShape && effectiveState.canOcclude() && effectiveState.isSolidRender();
         if (isLavaFluid) {
             emit = Math.max(emit, 15);
-            opaqueCube = true;
+            opaqueCube = false;
         }
 
         boolean isInvisibleLight = isInvisibleShape && !isLavaFluid && emit > 0;
@@ -457,7 +1034,7 @@ public final class Mc263ChunkAdapter {
         boolean isThinVegetation = !isInvisibleShape && !opaqueCube && !isLavaFluid && emit == 0
                 && !isGlass && !isTintedGlass && !isFullCubeFoliage && isPassThroughVegetation(path);
 
-        VoxelShape collisionShape = (isInvisibleShape || opaqueCube || isThinVegetation || isTintedGlass)
+        VoxelShape collisionShape = (isInvisibleShape || opaqueCube || isThinVegetation || isTintedGlass || isLavaFluid)
                 ? null
                 : resolvePureCollisionShape(effectiveState, region, pos);
         boolean hasCollision = (collisionShape != null && !collisionShape.isEmpty());
@@ -507,7 +1084,7 @@ public final class Mc263ChunkAdapter {
             } else {
                 layer = (!opaqueCube && (isGlass || path.contains("portal")))
                         ? RenderLayerKind.TRANSLUCENT
-                        : (opaqueCube ? RenderLayerKind.SOLID : RenderLayerKind.CUTOUT);
+                        : ((opaqueCube || isLavaFluid) ? RenderLayerKind.SOLID : RenderLayerKind.CUTOUT);
                 waveTag = classifySemanticWaveTag(path, isLavaFluid, opaqueCube, emit);
                 packedMetaLevel = emit;
                 if (emit == 0 && waveTag == 8) {
@@ -532,7 +1109,7 @@ public final class Mc263ChunkAdapter {
 
     private static VoxelShape resolvePureCollisionShape(
             BlockState state,
-            RenderSectionRegion region,
+            BlockGetter region,
             BlockPos pos
     ) {
         try {
@@ -544,7 +1121,7 @@ public final class Mc263ChunkAdapter {
 
     private static VoxelShape resolvePureVisualShape(
             BlockState state,
-            RenderSectionRegion region,
+            BlockGetter region,
             BlockPos pos
     ) {
         try {
@@ -763,7 +1340,7 @@ public final class Mc263ChunkAdapter {
         if (path.contains("redstone_lamp")) return 0xFF9838;
         if (path.contains("verdant")) return 0x52FF78;
         if (path.contains("glow_lichen") || path.contains("sea_pickle")) return 0x8CE0AD;
-        if (path.contains("sea_lantern") || path.contains("conduit") || path.contains("beacon")) return 0x85F2FF;
+        if (path.contains("sea_lantern") || path.contains("conduit") || path.contains("beacon")) return 0xFFE4C4;
         if (path.contains("sculk")) return 0x18C8D8;
         if (path.contains("soul")) return 0x24DBFF;
         if (path.contains("end_rod")) return 0xF5DCFF;
@@ -880,6 +1457,7 @@ public final class Mc263ChunkAdapter {
         }
         if (path.contains("quartz_block") || path.contains("smooth_quartz") || path.contains("quartz_bricks")
                 || path.contains("quartz_pillar") || path.contains("chiseled_quartz") || path.contains("quartz_slab")
+                || path.endsWith("_concrete")
                 || path.endsWith("glazed_terracotta") || path.equals("calcite")) {
             return 8;
         }
@@ -923,5 +1501,105 @@ public final class Mc263ChunkAdapter {
             bakedPaletteVersion = ver;
         }
         return PERSISTENT_PALETTE_BUFFER;
+    }
+
+    /**
+     * Populates a 256x128x256 uint16 grid of OptiFine/Iris {@code block.properties} numeric IDs
+     * for fast vertex-shader {@code mc_Entity.x} lookup during Legacy Iris terrain and shadow draws.
+     */
+    public static void fillIrisBlockIdGrid(
+            net.minecraft.client.multiplayer.ClientLevel level,
+            Map<String, Integer> blockIdMap,
+            int originX,
+            int originY,
+            int originZ,
+            MemorySegment out256x128x256
+    ) {
+        out256x128x256.fill((byte) 0);
+        if (level == null || blockIdMap == null || blockIdMap.isEmpty()) {
+            return;
+        }
+        int[] cache = getOrRebuildIrisIdCache(blockIdMap);
+        int baseChunkX = originX >> 4;
+        int baseChunkZ = originZ >> 4;
+        int minSecY = level.getMinSectionY();
+
+        for (int czOff = 0; czOff < 16; ++czOff) {
+            int chunkZ = baseChunkZ + czOff;
+            for (int cxOff = 0; cxOff < 16; ++cxOff) {
+                int chunkX = baseChunkX + cxOff;
+                LevelChunk chunk = level.getChunkSource().getChunk(chunkX, chunkZ, ChunkStatus.FULL, false);
+                if (chunk == null) {
+                    continue;
+                }
+                LevelChunkSection[] sections = chunk.getSections();
+                for (int syOff = 0; syOff < 8; ++syOff) {
+                    int secY = (originY >> 4) + syOff;
+                    int secIdx = secY - minSecY;
+                    if (secIdx < 0 || secIdx >= sections.length) {
+                        continue;
+                    }
+                    LevelChunkSection section = sections[secIdx];
+                    if (section == null || section.hasOnlyAir()) {
+                        continue;
+                    }
+                    int gridXBase = cxOff << 4;
+                    int gridYBase = syOff << 4;
+                    int gridZBase = czOff << 4;
+                    for (int ly = 0; ly < 16; ++ly) {
+                        int gy = gridYBase + ly;
+                        int yRow = gy * 256;
+                        for (int lz = 0; lz < 16; ++lz) {
+                            int gz = gridZBase + lz;
+                            int baseIdx = (yRow + gz) * 256 + gridXBase;
+                            for (int lx = 0; lx < 16; ++lx) {
+                                BlockState st = section.getBlockState(lx, ly, lz);
+                                if (st.isAir()) {
+                                    continue;
+                                }
+                                int mapped = lookupIrisIdFast(st, cache, blockIdMap);
+                                if (mapped > 0) {
+                                    out256x128x256.set(ValueLayout.JAVA_SHORT, ((long) (baseIdx + lx)) << 1L, (short) mapped);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static synchronized int[] getOrRebuildIrisIdCache(Map<String, Integer> blockIdMap) {
+        if (cachedIrisBlockMapRef != blockIdMap) {
+            Arrays.fill(stateIdToIrisBlockIdCache, -1);
+            cachedIrisBlockMapRef = blockIdMap;
+        }
+        return stateIdToIrisBlockIdCache;
+    }
+
+    private static int lookupIrisIdFast(BlockState state, int[] cache, Map<String, Integer> blockIdMap) {
+        int rawId = Block.getId(state);
+        if (rawId >= 0 && rawId < cache.length) {
+            int cached = cache[rawId];
+            if (cached >= 0) {
+                return cached;
+            }
+        }
+        var key = BuiltInRegistries.BLOCK.getKey(state.getBlock());
+        int resolved = 0;
+        if (key != null) {
+            String full = key.toString();
+            Integer id = blockIdMap.get(full);
+            if (id == null) {
+                id = blockIdMap.get(key.getPath());
+            }
+            if (id != null && id > 0) {
+                resolved = id;
+            }
+        }
+        if (rawId >= 0 && rawId < cache.length) {
+            cache[rawId] = resolved;
+        }
+        return resolved;
     }
 }

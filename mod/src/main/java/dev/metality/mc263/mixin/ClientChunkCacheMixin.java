@@ -37,6 +37,7 @@ public abstract class ClientChunkCacheMixin {
             ClientboundLevelChunkPacketData data,
             CallbackInfoReturnable<LevelChunk> cir
     ) {
+        Mc263ChunkAdapter.onChunkReplaced(x, z);
         LevelChunk chunk = cir.getReturnValue();
         if (chunk == null) {
             return;

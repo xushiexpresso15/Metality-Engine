@@ -27,4 +27,14 @@ public interface GlslSpirvTranspilerSpi {
             String preprocessedGlsl,
             boolean stripDiscardForSolidHsr
     );
+
+    default TranspiledMsl transpileLegacyGlslToMsl(
+            String shaderLabel,
+            ShaderStage stage,
+            String preprocessedGlsl,
+            boolean stripDiscardForSolidHsr,
+            boolean enableRelaxedFp16
+    ) {
+        return transpileLegacyGlslToMsl(shaderLabel, stage, preprocessedGlsl, stripDiscardForSolidHsr);
+    }
 }

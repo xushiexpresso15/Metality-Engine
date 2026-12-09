@@ -38,11 +38,12 @@ public abstract class ClientLevelMixin {
         }
         int cx = chunk.getPos().x();
         int cz = chunk.getPos().z();
+        Mc263ChunkAdapter.onChunkUnloaded(cx, cz);
         LevelChunkSection[] sections = chunk.getSections();
         if (sections != null) {
             for (int i = 0; i < sections.length; ++i) {
                 int secY = chunk.getSectionYFromSectionIndex(i);
-                Mc263ChunkAdapter.onSectionRemoved(cx, secY, cz);
+                Mc263ChunkAdapter.onSectionUnloaded(cx, secY, cz);
             }
         }
     }

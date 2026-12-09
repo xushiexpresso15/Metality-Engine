@@ -1,4 +1,5 @@
 #import "metality/metal_context.hpp"
+#include <chrono>
 #include <cstdio>
 
 extern "C" {
@@ -23,7 +24,12 @@ uint64_t metality_begin_frame(MetalityContext* ctx) {
         }
         if (frame_id > eff_max_fif) {
             const uint64_t wait_target = frame_id - eff_max_fif;
+            const auto t0 = std::chrono::steady_clock::now();
             [ctx->frame_event waitUntilSignaledValue:wait_target timeoutMS:2000];
+            const auto t1 = std::chrono::steady_clock::now();
+            const uint64_t wait_ns = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+            ctx->total_begin_wait_ns.fetch_add(wait_ns, std::memory_order_relaxed);
         }
 
         // 2. 安全回收所有 GPU 已確認執行完畢的退役 UMA 區塊緩衝區與紋理（防止讀寫競爭並確保 Render Thread 無鎖查找生命週期安全）
@@ -39,11 +45,11 @@ uint64_t metality_begin_frame(MetalityContext* ctx) {
                 ctx->retired_textures.pop_front();
             }
         }
+        ctx->tex_staging_off[static_cast<size_t>(frame_id % MetalityContextImpl::kTexStagingSlots)] = 0u;
 
         // 3. 建立當前幀的主 Command Buffer（使用標準 retained commandBuffer，確保 @autoreleasepool 暫態資源安全存活至 GPU 完成）
         ctx->active_command_buffer = [ctx->command_queue commandBuffer];
-        ctx->active_command_buffer.label =
-            [NSString stringWithFormat:@"MetalityFrame_%llu", static_cast<unsigned long long>(frame_id)];
+        ctx->active_command_buffer.label = @"MetalityFrame";
         return frame_id;
     }
 }
@@ -62,7 +68,12 @@ void metality_end_frame(MetalityContext* ctx, bool present_drawable) {
         if (present_drawable) {
             id<CAMetalDrawable> drawable = ctx->active_drawable;
             if (!drawable && ctx->metal_layer) {
+                const auto d0 = std::chrono::steady_clock::now();
                 drawable = [ctx->metal_layer nextDrawable];
+                const auto d1 = std::chrono::steady_clock::now();
+                ctx->total_drawable_wait_ns.fetch_add(
+                    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(d1 - d0).count()),
+                    std::memory_order_relaxed);
             }
             if (drawable) {
                 [ctx->active_command_buffer presentDrawable:drawable];
@@ -70,10 +81,21 @@ void metality_end_frame(MetalityContext* ctx, bool present_drawable) {
             ctx->active_drawable = nil;
         }
 
+        ctx->cbs_since_present += 1u;
+        ctx->total_command_buffers.fetch_add(1u, std::memory_order_relaxed);
+        if (present_drawable) {
+            ctx->cbs_last_presented.store(ctx->cbs_since_present, std::memory_order_relaxed);
+            ctx->cbs_since_present = 0u;
+            ctx->total_presented_frames.fetch_add(1u, std::memory_order_relaxed);
+        }
+
         const uint64_t signaled_frame_id = ctx->current_frame_id;
         id<MTLSharedEvent> frame_event = ctx->frame_event;
         [ctx->active_command_buffer encodeSignalEvent:frame_event value:signaled_frame_id];
         std::shared_ptr<std::atomic<uint64_t>> gpu_ns_ptr = ctx->last_gpu_time_ns;
+        std::shared_ptr<std::atomic<uint64_t>> pend_ns_ptr = ctx->pending_gpu_time_ns;
+        std::shared_ptr<std::atomic<uint64_t>> pres_ns_ptr = ctx->last_presented_gpu_ns;
+        const bool is_present = present_drawable;
         [ctx->active_command_buffer addCompletedHandler:^(id<MTLCommandBuffer> cb) {
             if (cb.status == MTLCommandBufferStatusError) {
                 const char* err_str = (cb.error && cb.error.localizedDescription)
@@ -87,8 +109,19 @@ void metality_end_frame(MetalityContext* ctx, bool present_drawable) {
                 }
             }
             if (cb.GPUEndTime > cb.GPUStartTime) {
-                const double ns = (cb.GPUEndTime - cb.GPUStartTime) * 1e9;
-                gpu_ns_ptr->store(static_cast<uint64_t>(ns), std::memory_order_relaxed);
+                const uint64_t ns = static_cast<uint64_t>((cb.GPUEndTime - cb.GPUStartTime) * 1e9);
+                gpu_ns_ptr->store(ns, std::memory_order_relaxed);
+                if (is_present) {
+                    const uint64_t prev = pend_ns_ptr->exchange(0ULL, std::memory_order_relaxed);
+                    pres_ns_ptr->store(prev + ns, std::memory_order_relaxed);
+                } else {
+                    pend_ns_ptr->fetch_add(ns, std::memory_order_relaxed);
+                }
+            } else if (is_present) {
+                const uint64_t prev = pend_ns_ptr->exchange(0ULL, std::memory_order_relaxed);
+                if (prev > 0ULL) {
+                    pres_ns_ptr->store(prev, std::memory_order_relaxed);
+                }
             }
         }];
         [ctx->active_command_buffer commit];
@@ -102,7 +135,10 @@ double metality_last_gpu_frame_ms(const MetalityContext* ctx) {
     if (!ctx || !ctx->last_gpu_time_ns) {
         return 0.0;
     }
-    const uint64_t ns = ctx->last_gpu_time_ns->load(std::memory_order_relaxed);
+    const uint64_t pres_ns = ctx->last_presented_gpu_ns
+        ? ctx->last_presented_gpu_ns->load(std::memory_order_relaxed)
+        : 0ULL;
+    const uint64_t ns = (pres_ns > 0ULL) ? pres_ns : ctx->last_gpu_time_ns->load(std::memory_order_relaxed);
     return static_cast<double>(ns) / 1e6;
 }
 
@@ -113,7 +149,38 @@ bool metality_wait_frame_complete(MetalityContext* ctx, uint64_t frame_id, uint6
     if (frame_id == 0 || ctx->frame_event.signaledValue >= frame_id) {
         return true;
     }
-    return [ctx->frame_event waitUntilSignaledValue:frame_id timeoutMS:timeout_ms] == YES;
+    const auto w0 = std::chrono::steady_clock::now();
+    const bool ok = ([ctx->frame_event waitUntilSignaledValue:frame_id timeoutMS:timeout_ms] == YES);
+    const auto w1 = std::chrono::steady_clock::now();
+    ctx->total_fence_wait_ns.fetch_add(
+        static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(w1 - w0).count()),
+        std::memory_order_relaxed);
+    return ok;
+}
+
+void metality_poll_native_frame_stats(
+    const MetalityContext* ctx,
+    MetalityNativeFrameStats* out_stats
+) {
+    if (!out_stats) {
+        return;
+    }
+    std::memset(out_stats, 0, sizeof(MetalityNativeFrameStats));
+    if (!ctx) {
+        return;
+    }
+    const uint64_t pres_ns = ctx->last_presented_gpu_ns
+        ? ctx->last_presented_gpu_ns->load(std::memory_order_relaxed)
+        : 0ULL;
+    out_stats->last_presented_gpu_ns = (pres_ns > 0ULL || !ctx->last_gpu_time_ns)
+        ? pres_ns
+        : ctx->last_gpu_time_ns->load(std::memory_order_relaxed);
+    out_stats->total_begin_wait_ns = ctx->total_begin_wait_ns.load(std::memory_order_relaxed);
+    out_stats->total_drawable_wait_ns = ctx->total_drawable_wait_ns.load(std::memory_order_relaxed);
+    out_stats->total_fence_wait_ns = ctx->total_fence_wait_ns.load(std::memory_order_relaxed);
+    out_stats->total_command_buffers = ctx->total_command_buffers.load(std::memory_order_relaxed);
+    out_stats->total_presented_frames = ctx->total_presented_frames.load(std::memory_order_relaxed);
+    out_stats->cbs_in_last_frame = ctx->cbs_last_presented.load(std::memory_order_relaxed);
 }
 
 float metality_recommended_render_scale(const MetalityContext* ctx, bool thermal_adaptive_enabled) {

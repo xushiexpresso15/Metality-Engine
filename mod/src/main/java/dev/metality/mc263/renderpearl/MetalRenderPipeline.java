@@ -11,6 +11,7 @@ import dev.metality.backend.MetalGpuDevice;
 import dev.metality.nativebridge.MetalityFFM;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -37,6 +38,17 @@ public final class MetalRenderPipeline implements BackendRenderPipeline {
     private final boolean quads;
     private final boolean triangleFan;
     private final List<BindGroupLayout.UniformDescription> uniforms;
+    private final boolean usesTerrainUniform;
+    private final boolean usesDynamicTransforms;
+    private final boolean usesChunkSection;
+    private final boolean hasVb1;
+    private final int dynTransformsIndex;
+    private final int sampler0Index;
+    private final int vb0Stride;
+    private final int entityPosOffset;
+    private final int entityUvOffset;
+    private final boolean entityShadowCaster;
+    private final float entityShadowAlphaRef;
     private final MetalityFFM.VertexBufferLayoutDesc[] vbLayouts;
     private final MetalityFFM.VertexAttributeDesc[] attributes;
     private final ConcurrentHashMap<Long, Long> singlePsoCache = new ConcurrentHashMap<>();
@@ -87,8 +99,62 @@ public final class MetalRenderPipeline implements BackendRenderPipeline {
         this.quads = quads;
         this.triangleFan = triangleFan;
         this.uniforms = uniforms != null ? List.copyOf(uniforms) : List.of();
+        boolean hasTerrain = false;
+        boolean hasDyn = false;
+        boolean hasChunkSec = false;
+        int dynIdx = -1;
+        int samp0Idx = -1;
+        for (int ui = 0; ui < this.uniforms.size(); ++ui) {
+            String uName = this.uniforms.get(ui).name();
+            if ("TerrainUniform".equals(uName)) hasTerrain = true;
+            else if ("DynamicTransforms".equals(uName)) {
+                hasDyn = true;
+                if (dynIdx < 0) dynIdx = ui;
+            } else if ("ChunkSection".equals(uName)) hasChunkSec = true;
+            else if ("Sampler0".equals(uName) && samp0Idx < 0) samp0Idx = ui;
+        }
+        this.usesTerrainUniform = hasTerrain;
+        this.usesDynamicTransforms = hasDyn;
+        this.usesChunkSection = hasChunkSec;
+        this.dynTransformsIndex = dynIdx;
+        this.sampler0Index = samp0Idx;
         this.vbLayouts = vbLayouts;
+        this.hasVb1 = (this.vbLayouts != null && this.vbLayouts.length > 1);
         this.attributes = attributes;
+        int s0 = 0;
+        if (this.vbLayouts != null) {
+            for (var vb : this.vbLayouts) {
+                if (vb.slot() == 0) {
+                    s0 = vb.stride();
+                    break;
+                }
+            }
+        }
+        this.vb0Stride = s0;
+        int pOff = -1;
+        int uOff = -1;
+        if (this.attributes != null) {
+            for (var a : this.attributes) {
+                if (a.bufferSlot() == 0 && a.format() == MetalityFFM.VTX_FLOAT3 && pOff < 0) {
+                    pOff = a.offset();
+                } else if (a.bufferSlot() == 0 && a.format() == MetalityFFM.VTX_FLOAT2 && (uOff < 0 || a.location() == 2)) {
+                    uOff = a.offset();
+                }
+            }
+        }
+        this.entityPosOffset = pOff;
+        this.entityUvOffset = uOff;
+        this.entityShadowCaster = hasDyn && !hasTerrain && !hasChunkSec && depthWriteEnabled
+                && s0 >= 12 && pOff >= 0 && (pOff & 3) == 0 && (pOff + 12) <= s0
+                && isEntityShadowCasterName(name);
+        String shortLower = extractShortPipelineName(name);
+        if (shortLower.contains("solid") && !shortLower.contains("cutout") && !shortLower.contains("translucent")) {
+            this.entityShadowAlphaRef = -1.0f;
+        } else if (shortLower.contains("translucent")) {
+            this.entityShadowAlphaRef = 0.25f;
+        } else {
+            this.entityShadowAlphaRef = 0.10f;
+        }
         // 預編譯預設附著格式之 PSO 至 MTLBinaryArchive，消除畫面繪製時首次卡頓
         getOrCreatePso(defaultColorFormats, defaultDepthFormat);
     }
@@ -253,6 +319,117 @@ public final class MetalRenderPipeline implements BackendRenderPipeline {
 
     public String name() {
         return name;
+    }
+
+    public int depthCompare() {
+        return depthCompare;
+    }
+
+    public boolean depthWriteEnabled() {
+        return depthWriteEnabled;
+    }
+
+    public int cullMode() {
+        return cullMode;
+    }
+
+    public int blendMode0() {
+        return blendModes.length > 0 ? blendModes[0] : MetalityFFM.BLEND_OPAQUE;
+    }
+
+    public MetalityFFM.VertexBufferLayoutDesc[] vbLayouts() {
+        return vbLayouts;
+    }
+
+    public MetalityFFM.VertexAttributeDesc[] attributes() {
+        return attributes;
+    }
+
+    public List<BindGroupLayout.UniformDescription> uniforms() {
+        return uniforms;
+    }
+
+    public boolean usesTerrainUniform() {
+        return usesTerrainUniform;
+    }
+
+    public boolean usesDynamicTransforms() {
+        return usesDynamicTransforms;
+    }
+
+    public boolean usesChunkSection() {
+        return usesChunkSection;
+    }
+
+    public boolean hasVb1() {
+        return hasVb1;
+    }
+
+    public int dynTransformsIndex() {
+        return dynTransformsIndex;
+    }
+
+    public int sampler0Index() {
+        return sampler0Index;
+    }
+
+    public int vb0Stride() {
+        return vb0Stride;
+    }
+
+    public int entityPosOffset() {
+        return entityPosOffset;
+    }
+
+    public int entityUvOffset() {
+        return entityUvOffset;
+    }
+
+    public boolean isEntityShadowCaster() {
+        return entityShadowCaster;
+    }
+
+    public float entityShadowAlphaRef() {
+        return entityShadowAlphaRef;
+    }
+
+    private static String extractShortPipelineName(String name) {
+        if (name == null) {
+            return "";
+        }
+        String lowerName = name.toLowerCase(Locale.ROOT);
+        int slash = lowerName.lastIndexOf('/');
+        String shortName = (slash >= 0) ? lowerName.substring(slash + 1) : lowerName;
+        int colon = shortName.lastIndexOf(':');
+        return (colon >= 0) ? shortName.substring(colon + 1) : shortName;
+    }
+
+    public static boolean isEntityShadowCasterName(String name) {
+        String shortName = extractShortPipelineName(name);
+        if (shortName.isEmpty()) {
+            return false;
+        }
+        boolean excluded = shortName.contains("terrain") || shortName.contains("sky")
+                || shortName.contains("star") || shortName.contains("sun") || shortName.contains("moon")
+                || shortName.contains("celestial") || shortName.contains("cloud") || shortName.contains("weather")
+                || shortName.contains("rain") || shortName.contains("snow") || shortName.contains("particle")
+                || shortName.contains("glint") || shortName.contains("outline") || shortName.contains("lines")
+                || shortName.contains("line_strip") || shortName.contains("debug") || shortName.contains("text")
+                || shortName.contains("shadow") || shortName.contains("beacon") || shortName.contains("water")
+                || shortName.contains("tripwire") || shortName.contains("leash") || shortName.contains("eyes")
+                || shortName.contains("lightning") || shortName.contains("end_portal") || shortName.contains("end_gateway")
+                || shortName.contains("world_border") || shortName.contains("crumbling")
+                || shortName.contains("gui") || shortName.contains("blit")
+                || shortName.contains("lightmap") || shortName.contains("panorama")
+                || shortName.contains("sunrise") || shortName.contains("wireframe")
+                || shortName.contains("crosshair") || shortName.contains("vignette")
+                || shortName.contains("mojang_logo") || shortName.contains("screen_effect")
+                || shortName.contains("animate_sprite") || shortName.contains("oit_")
+                || shortName.contains("integrate_depth") || shortName.contains("tracy")
+                || shortName.contains("dragon_rays") || shortName.contains("energy_swirl")
+                || shortName.contains("breeze_wind") || shortName.contains("end_crystal_beam")
+                || shortName.contains("translucent_block");
+        return !excluded;
     }
 
     @Override

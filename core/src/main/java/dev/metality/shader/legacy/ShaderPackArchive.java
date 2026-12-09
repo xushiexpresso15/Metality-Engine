@@ -150,35 +150,42 @@ public final class ShaderPackArchive implements AutoCloseable {
         return Files.isRegularFile(dirShaderParent.resolve(norm));
     }
 
-    public Optional<String> readString(String relativePath) {
+    public Optional<byte[]> readBytes(String relativePath) {
         String norm = normalizeSlash(relativePath);
         try {
-            byte[] bytes;
             if (zipFile != null) {
                 ZipEntry ze = zipEntriesByNormalizedPath.get(norm);
                 if (ze == null) {
                     return Optional.empty();
                 }
                 try (InputStream in = zipFile.getInputStream(ze)) {
-                    bytes = in.readAllBytes();
+                    return Optional.of(in.readAllBytes());
                 }
             } else {
                 Path p = dirShaderParent.resolve(norm);
                 if (!Files.isRegularFile(p)) {
                     return Optional.empty();
                 }
-                bytes = Files.readAllBytes(p);
-            }
-            try {
-                var decoder = StandardCharsets.UTF_8.newDecoder()
-                        .onMalformedInput(CodingErrorAction.REPORT)
-                        .onUnmappableCharacter(CodingErrorAction.REPORT);
-                return Optional.of(decoder.decode(ByteBuffer.wrap(bytes)).toString());
-            } catch (CharacterCodingException e) {
-                return Optional.of(new String(bytes, StandardCharsets.ISO_8859_1));
+                return Optional.of(Files.readAllBytes(p));
             }
         } catch (IOException e) {
             return Optional.empty();
+        }
+    }
+
+    public Optional<String> readString(String relativePath) {
+        Optional<byte[]> opt = readBytes(relativePath);
+        if (opt.isEmpty()) {
+            return Optional.empty();
+        }
+        byte[] bytes = opt.get();
+        try {
+            var decoder = StandardCharsets.UTF_8.newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT);
+            return Optional.of(decoder.decode(ByteBuffer.wrap(bytes)).toString());
+        } catch (CharacterCodingException e) {
+            return Optional.of(new String(bytes, StandardCharsets.ISO_8859_1));
         }
     }
 

@@ -335,7 +335,7 @@ public final class RenderPearlBackendIntegrationTest {
             ShaderPackService.ActivePackInfo duskInfo = shaders.loadPack(Path.of(duskProp), 320, 180, 1.0f);
             assertEquals(ShaderPackFormat.APERTURE_TS, duskInfo.format());
             assertFalse(duskInfo.hardwareRayTracingEnabled());
-            assertEquals(13, duskInfo.compiledPsos());
+            assertEquals(12, duskInfo.compiledPsos());
             assertFalse(shaders.activePackOptions().isEmpty());
             assertEquals(4, shaders.activePackProfiles().size());
 

@@ -1,6 +1,7 @@
 #import "metality/metal_context.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <vector>
@@ -64,6 +65,33 @@ inline bool fast_lookup_texture(
     ctx->fast_tex_publish_locked(h, it->second.texture);
     out_tex = it->second.texture;
     return out_tex != nil;
+}
+
+inline bool fast_lookup_buffer_texel(
+    MetalityContext* ctx,
+    MetalityBufferHandle h,
+    uint64_t offset,
+    uint64_t size_bytes,
+    uint32_t pf_raw,
+    __unsafe_unretained id<MTLTexture>& out_view
+) noexcept {
+    out_view = nil;
+    if (h == 0) return false;
+    auto& s = ctx->fast_buf_cache[h & (metality::kFastBufSlots - 1u)];
+    const uint64_t seq1 = s.seq.load(std::memory_order_acquire);
+    if ((seq1 & 1u) == 0u && s.handle == h
+            && s.cached_tex_view != nil
+            && s.cached_tex_offset == offset
+            && s.cached_tex_size == size_bytes
+            && s.cached_tex_fmt == pf_raw) {
+        __unsafe_unretained id<MTLTexture> tv = s.cached_tex_view;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (s.seq.load(std::memory_order_relaxed) == seq1 && tv != nil) {
+            out_view = tv;
+            return true;
+        }
+    }
+    return false;
 }
 
 inline bool fast_lookup_sampler(
@@ -160,6 +188,10 @@ MTLPixelFormat map_pixel_format(MetalityPixelFormat fmt) {
             return MTLPixelFormatRGBA32Float;
         case METALITY_FORMAT_RGBA16_SINT:
             return MTLPixelFormatRGBA16Sint;
+        case METALITY_FORMAT_RGBA8_SNORM:
+            return MTLPixelFormatRGBA8Snorm;
+        case METALITY_FORMAT_RG8_UNORM:
+            return MTLPixelFormatRG8Unorm;
     }
     return MTLPixelFormatRGBA8Unorm;
 }
@@ -591,6 +623,9 @@ MetalityTextureHandle metality_texture_create(
             usage |= MTLTextureUsageShaderWrite;
         }
         td.usage = usage != MTLTextureUsageUnknown ? usage : MTLTextureUsageShaderRead;
+        if (td.pixelFormat == MTLPixelFormatR8Unorm) {
+            td.usage |= MTLTextureUsagePixelFormatView;
+        }
 
         if (desc->usage_flags & METALITY_TEX_USAGE_MEMORYLESS) {
             td.storageMode = MTLStorageModeMemoryless;
@@ -636,15 +671,11 @@ void metality_texture_upload_slice_region(
         return;
     }
     @autoreleasepool {
-        id<MTLTexture> tex = nil;
-        {
-            std::lock_guard<std::mutex> lock(ctx->resource_mutex);
-            auto it = ctx->textures.find(tex_handle);
-            if (it == ctx->textures.end()) {
-                return;
-            }
-            tex = it->second.texture;
+        __unsafe_unretained id<MTLTexture> tex_fast = nil;
+        if (!fast_lookup_texture(ctx, tex_handle, tex_fast)) {
+            return;
         }
+        id<MTLTexture> tex = tex_fast;
         const uint32_t bpp = bytes_per_pixel(tex.pixelFormat);
         const uint32_t effective_bpr = bytes_per_row > 0 ? bytes_per_row : (width * bpp);
         const size_t total_bytes = static_cast<size_t>(effective_bpr) * height;
@@ -661,12 +692,42 @@ void metality_texture_upload_slice_region(
             return;
         }
 
-        // 已開始 GPU 影格或 Private 紋理：透過暫存 Shared MTLBuffer + Blit 寫入，避免與在途 GPU 取樣競爭
-        id<MTLBuffer> staging = [ctx->device newBufferWithBytes:pixel_data
-                                                        length:total_bytes
-                                                       options:MTLResourceStorageModeShared];
+        // 已開始 GPU 影格或 Private 紋理：優先從 per-frame Shared staging ring sub-allocate（零 newBufferWithBytes 配置開銷）
+        id<MTLBuffer> staging = nil;
+        NSUInteger staging_off = 0;
+        if (can_use_active && ctx->current_frame_id > 0
+                && total_bytes > 0
+                && total_bytes <= MetalityContextImpl::kTexStagingRingBytes) {
+            const size_t slot = static_cast<size_t>(ctx->current_frame_id % MetalityContextImpl::kTexStagingSlots);
+            if (!ctx->tex_staging_ring[slot]
+                    || ctx->tex_staging_cap[slot] < MetalityContextImpl::kTexStagingRingBytes) {
+                id<MTLBuffer> ring = [ctx->device newBufferWithLength:MetalityContextImpl::kTexStagingRingBytes
+                                                             options:MTLResourceStorageModeShared];
+                if (ring) {
+                    ring.label = @"MetalityTexStagingRing";
+                    ctx->tex_staging_ring[slot] = ring;
+                    ctx->tex_staging_cap[slot] = MetalityContextImpl::kTexStagingRingBytes;
+                    ctx->tex_staging_off[slot] = 0u;
+                }
+            }
+            const size_t aligned_off = (ctx->tex_staging_off[slot] + 255u) & ~size_t(255u);
+            if (ctx->tex_staging_ring[slot] && aligned_off + total_bytes <= ctx->tex_staging_cap[slot]) {
+                uint8_t* dst = static_cast<uint8_t*>([ctx->tex_staging_ring[slot] contents]);
+                if (dst) {
+                    std::memcpy(dst + aligned_off, pixel_data, total_bytes);
+                    staging = ctx->tex_staging_ring[slot];
+                    staging_off = static_cast<NSUInteger>(aligned_off);
+                    ctx->tex_staging_off[slot] = aligned_off + total_bytes;
+                }
+            }
+        }
         if (!staging) {
-            return;
+            staging = [ctx->device newBufferWithBytes:pixel_data
+                                              length:total_bytes
+                                             options:MTLResourceStorageModeShared];
+            if (!staging) {
+                return;
+            }
         }
 
         id<MTLCommandBuffer> cmd_buf = can_use_active ? ctx->active_command_buffer : nil;
@@ -677,13 +738,14 @@ void metality_texture_upload_slice_region(
             [ctx->active_render_encoder endEncoding];
             ctx->active_render_encoder = nil;
             ctx->enc_state.reset();
+            ctx->iris_draw_active = false;
             ctx->active_pass_width = 0;
             ctx->active_pass_height = 0;
         }
 
         id<MTLBlitCommandEncoder> blit = [cmd_buf blitCommandEncoder];
         [blit copyFromBuffer:staging
-                sourceOffset:0
+                sourceOffset:staging_off
            sourceBytesPerRow:effective_bpr
          sourceBytesPerImage:total_bytes
                   sourceSize:MTLSizeMake(width, height, 1)
@@ -1289,6 +1351,7 @@ bool begin_render_pass_internal(
             [ctx->active_render_encoder endEncoding];
             ctx->active_render_encoder = nil;
             ctx->enc_state.reset();
+            ctx->iris_draw_active = false;
         }
 
         id<MTLTexture> resolved_colors[4] = {nil, nil, nil, nil};
@@ -1303,17 +1366,21 @@ bool begin_render_pass_internal(
             if (h == 0) {
                 if (i == 0 && allow_swapchain_fallback) {
                     if (!ctx->active_drawable && ctx->metal_layer) {
+                        const auto d0 = std::chrono::steady_clock::now();
                         ctx->active_drawable = [ctx->metal_layer nextDrawable];
+                        const auto d1 = std::chrono::steady_clock::now();
+                        ctx->total_drawable_wait_ns.fetch_add(
+                            static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(d1 - d0).count()),
+                            std::memory_order_relaxed);
                     }
                     if (ctx->active_drawable) {
                         resolved_colors[0] = ctx->active_drawable.texture;
                     }
                 }
             } else {
-                std::lock_guard<std::mutex> lock(ctx->resource_mutex);
-                auto it = ctx->textures.find(h);
-                if (it != ctx->textures.end()) {
-                    resolved_colors[i] = it->second.texture;
+                __unsafe_unretained id<MTLTexture> resolved = nil;
+                if (fast_lookup_texture(ctx, h, resolved)) {
+                    resolved_colors[i] = resolved;
                 }
             }
             id<MTLTexture> ct = resolved_colors[i];
@@ -1331,10 +1398,9 @@ bool begin_render_pass_internal(
         }
 
         if (depth_target != 0) {
-            std::lock_guard<std::mutex> lock(ctx->resource_mutex);
-            auto it = ctx->textures.find(depth_target);
-            if (it != ctx->textures.end()) {
-                depth_tex = it->second.texture;
+            __unsafe_unretained id<MTLTexture> resolved_d = nil;
+            if (fast_lookup_texture(ctx, depth_target, resolved_d)) {
+                depth_tex = resolved_d;
             }
         }
         if (depth_tex) {
@@ -1444,6 +1510,7 @@ void metality_cmd_set_pso(MetalityContext* ctx, MetalityPsoHandle pso_handle) {
     if (!ctx || !ctx->active_render_encoder || pso_handle == 0) {
         return;
     }
+    ctx->iris_draw_active = false;
     ctx->enc_state.ensure_encoder((__bridge const void*)ctx->active_render_encoder);
     if (ctx->enc_state.bound_pso == pso_handle) {
         return;
@@ -1454,11 +1521,21 @@ void metality_cmd_set_pso(MetalityContext* ctx, MetalityPsoHandle pso_handle) {
     }
     ctx->enc_state.bound_pso = pso_handle;
     [ctx->active_render_encoder setRenderPipelineState:info.pso];
-    if (info.dss) {
+    const void* dss_ptr = info.dss ? (__bridge const void*)info.dss : nullptr;
+    if (info.dss && dss_ptr != ctx->enc_state.bound_dss_ptr) {
+        ctx->enc_state.bound_dss_ptr = dss_ptr;
         [ctx->active_render_encoder setDepthStencilState:info.dss];
     }
-    [ctx->active_render_encoder setCullMode:map_cull_mode(info.cull)];
-    [ctx->active_render_encoder setTriangleFillMode:info.fill];
+    if (!ctx->enc_state.has_cull_fill || info.cull != ctx->enc_state.bound_cull) {
+        ctx->enc_state.bound_cull = info.cull;
+        [ctx->active_render_encoder setCullMode:map_cull_mode(info.cull)];
+    }
+    const uint32_t fill_raw = static_cast<uint32_t>(info.fill);
+    if (!ctx->enc_state.has_cull_fill || fill_raw != ctx->enc_state.bound_fill) {
+        ctx->enc_state.bound_fill = fill_raw;
+        [ctx->active_render_encoder setTriangleFillMode:info.fill];
+    }
+    ctx->enc_state.has_cull_fill = true;
     ctx->active_primitive_type = info.prim;
 }
 
@@ -1616,6 +1693,12 @@ void metality_cmd_bind_texel_buffer(
     }
     const MTLPixelFormat pf = map_pixel_format(format);
     const uint32_t pf_raw = static_cast<uint32_t>(pf);
+    __unsafe_unretained id<MTLTexture> fast_view = nil;
+    if (fast_lookup_buffer_texel(ctx, buf_handle, offset, size_bytes, pf_raw, fast_view)) {
+        [ctx->active_render_encoder setVertexTexture:fast_view atIndex:slot];
+        [ctx->active_render_encoder setFragmentTexture:fast_view atIndex:slot];
+        return;
+    }
     id<MTLTexture> cached_view = nil;
     id<MTLBuffer> buf = nil;
     uint8_t* cpu_ptr = nullptr;
@@ -1631,6 +1714,7 @@ void metality_cmd_bind_texel_buffer(
             entry.cached_tex_size == size_bytes &&
             entry.cached_tex_fmt == pf_raw) {
             cached_view = entry.cached_tex_view;
+            ctx->fast_buf_publish_locked(entry);
         } else {
             buf = entry.mtl_buffer;
             cpu_ptr = static_cast<uint8_t*>(entry.cpu_ptr);
@@ -1666,14 +1750,20 @@ void metality_cmd_bind_texel_buffer(
                                               offset:static_cast<NSUInteger>(offset)
                                          bytesPerRow:aligned_bpr];
             if (tex_view) {
-                std::lock_guard<std::mutex> lock(ctx->resource_mutex);
-                auto it = ctx->live_buffers.find(buf_handle);
-                if (it != ctx->live_buffers.end() && it->second.mtl_buffer == buf) {
-                    it->second.cached_tex_view = tex_view;
-                    it->second.cached_tex_offset = offset;
-                    it->second.cached_tex_size = size_bytes;
-                    it->second.cached_tex_fmt = pf_raw;
+                id<MTLTexture> prev_view = nil;
+                {
+                    std::lock_guard<std::mutex> lock(ctx->resource_mutex);
+                    auto it = ctx->live_buffers.find(buf_handle);
+                    if (it != ctx->live_buffers.end() && it->second.mtl_buffer == buf) {
+                        prev_view = it->second.cached_tex_view;
+                        it->second.cached_tex_view = tex_view;
+                        it->second.cached_tex_offset = offset;
+                        it->second.cached_tex_size = size_bytes;
+                        it->second.cached_tex_fmt = pf_raw;
+                        ctx->fast_buf_publish_locked(it->second);
+                    }
                 }
+                (void)prev_view;
             }
         } else if (cpu_ptr != nullptr) {
             const NSUInteger copy_bytes = static_cast<NSUInteger>(
@@ -1743,6 +1833,17 @@ void metality_cmd_draw_indexed_instanced(
     if (!fast_lookup_buffer(ctx, index_buf, ib)) {
         return;
     }
+    if (ctx->iris_draw_active) {
+        const uint32_t bv_mod4 = static_cast<uint32_t>(base_vertex) & 3u;
+        const uint32_t cur_mod4 = (static_cast<uint32_t>(ctx->iris_last_draw_u.draw_meta[3]) >> 18u) & 3u;
+        if (bv_mod4 != cur_mod4) {
+            const uint32_t cleared = static_cast<uint32_t>(ctx->iris_last_draw_u.draw_meta[3]) & ~(3u << 18u);
+            ctx->iris_last_draw_u.draw_meta[3] = static_cast<int32_t>(cleared | (bv_mod4 << 18u));
+            [ctx->active_render_encoder setVertexBytes:&ctx->iris_last_draw_u
+                                                length:sizeof(MetalityIrisDrawUniforms)
+                                               atIndex:1];
+        }
+    }
     [ctx->active_render_encoder drawIndexedPrimitives:ctx->active_primitive_type
                                            indexCount:index_count
                                             indexType:(index_is_u16 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32)
@@ -1751,6 +1852,102 @@ void metality_cmd_draw_indexed_instanced(
                                         instanceCount:instance_count
                                            baseVertex:base_vertex
                                          baseInstance:base_instance];
+}
+
+void metality_cmd_multi_draw_indexed_packed(
+    MetalityContext* ctx,
+    MetalityBufferHandle index_buf,
+    bool index_is_u16,
+    const int32_t* draw_params_triplets,
+    uint32_t draw_count,
+    uint32_t instance_count,
+    uint32_t base_instance
+) {
+    if (!ctx || !ctx->active_render_encoder || index_buf == 0
+            || !draw_params_triplets || draw_count == 0 || instance_count == 0) {
+        return;
+    }
+    __unsafe_unretained id<MTLBuffer> ib = nil;
+    if (!fast_lookup_buffer(ctx, index_buf, ib)) {
+        return;
+    }
+    const MTLIndexType idx_type = index_is_u16 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32;
+    const uint64_t idx_bytes = index_is_u16 ? 2ull : 4ull;
+    const MTLPrimitiveType prim = ctx->active_primitive_type;
+    for (uint32_t i = 0; i < draw_count; ++i) {
+        const int32_t count = draw_params_triplets[i * 3u];
+        if (count <= 0) {
+            continue;
+        }
+        const uint32_t first_idx = static_cast<uint32_t>(draw_params_triplets[i * 3u + 1u]);
+        const int32_t base_vertex = draw_params_triplets[i * 3u + 2u];
+        if (ctx->iris_draw_active) {
+            const uint32_t bv_mod4 = static_cast<uint32_t>(base_vertex) & 3u;
+            const uint32_t cur_mod4 = (static_cast<uint32_t>(ctx->iris_last_draw_u.draw_meta[3]) >> 18u) & 3u;
+            if (bv_mod4 != cur_mod4) {
+                const uint32_t cleared = static_cast<uint32_t>(ctx->iris_last_draw_u.draw_meta[3]) & ~(3u << 18u);
+                ctx->iris_last_draw_u.draw_meta[3] = static_cast<int32_t>(cleared | (bv_mod4 << 18u));
+                [ctx->active_render_encoder setVertexBytes:&ctx->iris_last_draw_u
+                                                    length:sizeof(MetalityIrisDrawUniforms)
+                                                   atIndex:1];
+            }
+        }
+        [ctx->active_render_encoder drawIndexedPrimitives:prim
+                                               indexCount:static_cast<NSUInteger>(count)
+                                                indexType:idx_type
+                                              indexBuffer:ib
+                                        indexBufferOffset:static_cast<NSUInteger>(static_cast<uint64_t>(first_idx) * idx_bytes)
+                                            instanceCount:instance_count
+                                               baseVertex:base_vertex
+                                             baseInstance:base_instance];
+    }
+}
+
+void metality_cmd_multi_draw_indexed_arrays(
+    MetalityContext* ctx,
+    MetalityBufferHandle index_buf,
+    bool index_is_u16,
+    const uint64_t* first_index_byte_offsets,
+    const int32_t* index_counts,
+    const int32_t* base_vertices,
+    uint32_t draw_count
+) {
+    if (!ctx || !ctx->active_render_encoder || index_buf == 0
+            || !first_index_byte_offsets || !index_counts || draw_count == 0) {
+        return;
+    }
+    __unsafe_unretained id<MTLBuffer> ib = nil;
+    if (!fast_lookup_buffer(ctx, index_buf, ib)) {
+        return;
+    }
+    const MTLIndexType idx_type = index_is_u16 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32;
+    const MTLPrimitiveType prim = ctx->active_primitive_type;
+    for (uint32_t i = 0; i < draw_count; ++i) {
+        const int32_t count = index_counts[i];
+        if (count <= 0) {
+            continue;
+        }
+        const int32_t base_vertex = base_vertices ? base_vertices[i] : 0;
+        if (ctx->iris_draw_active) {
+            const uint32_t bv_mod4 = static_cast<uint32_t>(base_vertex) & 3u;
+            const uint32_t cur_mod4 = (static_cast<uint32_t>(ctx->iris_last_draw_u.draw_meta[3]) >> 18u) & 3u;
+            if (bv_mod4 != cur_mod4) {
+                const uint32_t cleared = static_cast<uint32_t>(ctx->iris_last_draw_u.draw_meta[3]) & ~(3u << 18u);
+                ctx->iris_last_draw_u.draw_meta[3] = static_cast<int32_t>(cleared | (bv_mod4 << 18u));
+                [ctx->active_render_encoder setVertexBytes:&ctx->iris_last_draw_u
+                                                    length:sizeof(MetalityIrisDrawUniforms)
+                                                   atIndex:1];
+            }
+        }
+        [ctx->active_render_encoder drawIndexedPrimitives:prim
+                                               indexCount:static_cast<NSUInteger>(count)
+                                                indexType:idx_type
+                                              indexBuffer:ib
+                                        indexBufferOffset:static_cast<NSUInteger>(first_index_byte_offsets[i])
+                                            instanceCount:1
+                                               baseVertex:base_vertex
+                                             baseInstance:0];
+    }
 }
 
 void metality_cmd_draw_indexed_indirect(
@@ -1786,6 +1983,17 @@ void metality_cmd_draw_indexed_indirect(
         if (raw_cmds && (raw_cmds[i * 5u] == 0u || raw_cmds[i * 5u + 1u] == 0u)) {
             continue;
         }
+        if (ctx->iris_draw_active && raw_cmds) {
+            const uint32_t bv_mod4 = raw_cmds[i * 5u + 3u] & 3u;
+            const uint32_t cur_mod4 = (static_cast<uint32_t>(ctx->iris_last_draw_u.draw_meta[3]) >> 18u) & 3u;
+            if (bv_mod4 != cur_mod4) {
+                const uint32_t cleared = static_cast<uint32_t>(ctx->iris_last_draw_u.draw_meta[3]) & ~(3u << 18u);
+                ctx->iris_last_draw_u.draw_meta[3] = static_cast<int32_t>(cleared | (bv_mod4 << 18u));
+                [ctx->active_render_encoder setVertexBytes:&ctx->iris_last_draw_u
+                                                    length:sizeof(MetalityIrisDrawUniforms)
+                                                   atIndex:1];
+            }
+        }
         const NSUInteger arg_offset = static_cast<NSUInteger>(indirect_byte_offset + static_cast<uint64_t>(i) * 20ull);
         [ctx->active_render_encoder drawIndexedPrimitives:ctx->active_primitive_type
                                                 indexType:idx_type
@@ -1803,6 +2011,7 @@ void metality_cmd_end_render_pass(MetalityContext* ctx) {
     [ctx->active_render_encoder endEncoding];
     ctx->active_render_encoder = nil;
     ctx->enc_state.reset();
+    ctx->iris_draw_active = false;
     ctx->active_pass_width = 0;
     ctx->active_pass_height = 0;
     ctx->active_primitive_type = MTLPrimitiveTypeTriangle;
@@ -1823,22 +2032,16 @@ void metality_cmd_clear_color_depth(
             [ctx->active_render_encoder endEncoding];
             ctx->active_render_encoder = nil;
             ctx->enc_state.reset();
+            ctx->iris_draw_active = false;
             ctx->active_pass_width = 0;
             ctx->active_pass_height = 0;
         }
-        id<MTLTexture> ctex = nil;
-        id<MTLTexture> dtex = nil;
-        {
-            std::lock_guard<std::mutex> lock(ctx->resource_mutex);
-            if (color_tex != 0) {
-                auto it = ctx->textures.find(color_tex);
-                if (it != ctx->textures.end()) ctex = it->second.texture;
-            }
-            if (depth_tex != 0) {
-                auto it = ctx->textures.find(depth_tex);
-                if (it != ctx->textures.end()) dtex = it->second.texture;
-            }
-        }
+        __unsafe_unretained id<MTLTexture> ctex_fast = nil;
+        __unsafe_unretained id<MTLTexture> dtex_fast = nil;
+        if (color_tex != 0) fast_lookup_texture(ctx, color_tex, ctex_fast);
+        if (depth_tex != 0) fast_lookup_texture(ctx, depth_tex, dtex_fast);
+        id<MTLTexture> ctex = ctex_fast;
+        id<MTLTexture> dtex = dtex_fast;
         if (ctex && ctex.pixelFormat == MTLPixelFormatDepth32Float) {
             if (!dtex) dtex = ctex;
             ctex = nil;
@@ -1988,22 +2191,16 @@ void metality_cmd_clear_color_depth_rect(
             [ctx->active_render_encoder endEncoding];
             ctx->active_render_encoder = nil;
             ctx->enc_state.reset();
+            ctx->iris_draw_active = false;
             ctx->active_pass_width = 0;
             ctx->active_pass_height = 0;
         }
-        id<MTLTexture> ctex = nil;
-        id<MTLTexture> dtex = nil;
-        {
-            std::lock_guard<std::mutex> lock(ctx->resource_mutex);
-            if (color_tex != 0) {
-                auto it = ctx->textures.find(color_tex);
-                if (it != ctx->textures.end()) ctex = it->second.texture;
-            }
-            if (depth_tex != 0) {
-                auto it = ctx->textures.find(depth_tex);
-                if (it != ctx->textures.end()) dtex = it->second.texture;
-            }
-        }
+        __unsafe_unretained id<MTLTexture> ctex_fast = nil;
+        __unsafe_unretained id<MTLTexture> dtex_fast = nil;
+        if (color_tex != 0) fast_lookup_texture(ctx, color_tex, ctex_fast);
+        if (depth_tex != 0) fast_lookup_texture(ctx, depth_tex, dtex_fast);
+        id<MTLTexture> ctex = ctex_fast;
+        id<MTLTexture> dtex = dtex_fast;
         if (ctex && ((ctex.usage & MTLTextureUsageRenderTarget) == 0 || ctex.pixelFormat == MTLPixelFormatDepth32Float)) {
             ctex = nil;
         }
@@ -2111,22 +2308,24 @@ void metality_cmd_present_blit_texture(
             [ctx->active_render_encoder endEncoding];
             ctx->active_render_encoder = nil;
             ctx->enc_state.reset();
+            ctx->iris_draw_active = false;
         }
         if (!ctx->active_drawable && ctx->metal_layer) {
+            const auto d0 = std::chrono::steady_clock::now();
             ctx->active_drawable = [ctx->metal_layer nextDrawable];
+            const auto d1 = std::chrono::steady_clock::now();
+            ctx->total_drawable_wait_ns.fetch_add(
+                static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(d1 - d0).count()),
+                std::memory_order_relaxed);
         }
         if (!ctx->active_drawable || !ctx->active_drawable.texture) {
             return;
         }
-        id<MTLTexture> src_tex = nil;
-        {
-            std::lock_guard<std::mutex> lock(ctx->resource_mutex);
-            auto it = ctx->textures.find(src_color_tex);
-            if (it == ctx->textures.end()) {
-                return;
-            }
-            src_tex = it->second.texture;
+        __unsafe_unretained id<MTLTexture> src_fast = nil;
+        if (!fast_lookup_texture(ctx, src_color_tex, src_fast)) {
+            return;
         }
+        id<MTLTexture> src_tex = src_fast;
         id<MTLTexture> dst_tex = ctx->active_drawable.texture;
         const MTLPixelFormat src_pf = src_tex ? src_tex.pixelFormat : MTLPixelFormatInvalid;
         const MTLPixelFormat dst_pf = dst_tex.pixelFormat;
@@ -2150,12 +2349,15 @@ void metality_cmd_present_blit_texture(
             return;
         }
 
-        MetalitySamplerDesc sd{};
-        sd.linear_min_mag = 1;
-        sd.linear_mipmap = 0;
-        sd.repeat_wrap = 0;
-        sd.max_anisotropy = 1;
-        const MetalitySamplerHandle samp = metality_sampler_get_or_create(ctx, &sd);
+        if (ctx->present_sampler == 0) {
+            MetalitySamplerDesc sd{};
+            sd.linear_min_mag = 1;
+            sd.linear_mipmap = 0;
+            sd.repeat_wrap = 0;
+            sd.max_anisotropy = 1;
+            ctx->present_sampler = metality_sampler_get_or_create(ctx, &sd);
+        }
+        const MetalitySamplerHandle samp = ctx->present_sampler;
 
         MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
         rpd.colorAttachments[0].texture = dst_tex;
@@ -2192,30 +2394,29 @@ void metality_cmd_copy_buffer(
         return;
     }
     @autoreleasepool {
-        id<MTLBuffer> src = nil;
-        id<MTLBuffer> dst = nil;
-        uint8_t* src_cpu = nullptr;
-        uint8_t* dst_cpu = nullptr;
-        {
-            std::lock_guard<std::mutex> lock(ctx->resource_mutex);
-            auto sit = ctx->live_buffers.find(src_buf);
-            auto dit = ctx->live_buffers.find(dst_buf);
-            if (sit == ctx->live_buffers.end() || dit == ctx->live_buffers.end()) {
-                return;
-            }
-            if (src_off + size > sit->second.size_bytes || dst_off + size > dit->second.size_bytes) {
-                return;
-            }
-            src = sit->second.mtl_buffer;
-            dst = dit->second.mtl_buffer;
-            src_cpu = static_cast<uint8_t*>(sit->second.cpu_ptr);
-            dst_cpu = static_cast<uint8_t*>(dit->second.cpu_ptr);
+        __unsafe_unretained id<MTLBuffer> src_fast = nil;
+        __unsafe_unretained id<MTLBuffer> dst_fast = nil;
+        uint64_t src_size = 0;
+        uint64_t dst_size = 0;
+        void* src_cpu_void = nullptr;
+        void* dst_cpu_void = nullptr;
+        if (!fast_lookup_buffer(ctx, src_buf, src_fast, &src_size, &src_cpu_void) ||
+            !fast_lookup_buffer(ctx, dst_buf, dst_fast, &dst_size, &dst_cpu_void)) {
+            return;
         }
+        if (src_off + size > src_size || dst_off + size > dst_size) {
+            return;
+        }
+        id<MTLBuffer> src = src_fast;
+        id<MTLBuffer> dst = dst_fast;
+        uint8_t* src_cpu = static_cast<uint8_t*>(src_cpu_void);
+        uint8_t* dst_cpu = static_cast<uint8_t*>(dst_cpu_void);
         if (ctx->active_command_buffer && std::this_thread::get_id() == ctx->render_thread_id) {
             if (ctx->active_render_encoder) {
                 [ctx->active_render_encoder endEncoding];
                 ctx->active_render_encoder = nil;
                 ctx->enc_state.reset();
+                ctx->iris_draw_active = false;
                 ctx->active_pass_width = 0;
                 ctx->active_pass_height = 0;
             }
@@ -2250,22 +2451,19 @@ void metality_cmd_copy_texture_to_buffer(
         return;
     }
     @autoreleasepool {
-        id<MTLTexture> tex = nil;
-        id<MTLBuffer> buf = nil;
-        {
-            std::lock_guard<std::mutex> lock(ctx->resource_mutex);
-            auto tit = ctx->textures.find(src_tex);
-            auto bit = ctx->live_buffers.find(dst_buf);
-            if (tit == ctx->textures.end() || bit == ctx->live_buffers.end()) {
-                return;
-            }
-            tex = tit->second.texture;
-            buf = bit->second.mtl_buffer;
+        __unsafe_unretained id<MTLTexture> tex_fast = nil;
+        __unsafe_unretained id<MTLBuffer> buf_fast = nil;
+        if (!fast_lookup_texture(ctx, src_tex, tex_fast) ||
+            !fast_lookup_buffer(ctx, dst_buf, buf_fast)) {
+            return;
         }
+        id<MTLTexture> tex = tex_fast;
+        id<MTLBuffer> buf = buf_fast;
         if (ctx->active_render_encoder) {
             [ctx->active_render_encoder endEncoding];
             ctx->active_render_encoder = nil;
             ctx->enc_state.reset();
+            ctx->iris_draw_active = false;
         }
         const uint32_t bpr = bytes_per_row > 0 ? bytes_per_row : (width * bytes_per_pixel(tex.pixelFormat));
         id<MTLBlitCommandEncoder> blit = [ctx->active_command_buffer blitCommandEncoder];
@@ -2298,18 +2496,14 @@ void metality_cmd_copy_texture_region(
         return;
     }
     @autoreleasepool {
-        id<MTLTexture> src = nil;
-        id<MTLTexture> dst = nil;
-        {
-            std::lock_guard<std::mutex> lock(ctx->resource_mutex);
-            auto sit = ctx->textures.find(src_tex);
-            auto dit = ctx->textures.find(dst_tex);
-            if (sit == ctx->textures.end() || dit == ctx->textures.end()) {
-                return;
-            }
-            src = sit->second.texture;
-            dst = dit->second.texture;
+        __unsafe_unretained id<MTLTexture> src_fast = nil;
+        __unsafe_unretained id<MTLTexture> dst_fast = nil;
+        if (!fast_lookup_texture(ctx, src_tex, src_fast) ||
+            !fast_lookup_texture(ctx, dst_tex, dst_fast)) {
+            return;
         }
+        id<MTLTexture> src = src_fast;
+        id<MTLTexture> dst = dst_fast;
         if (!src || !dst) {
             return;
         }
@@ -2317,6 +2511,7 @@ void metality_cmd_copy_texture_region(
             [ctx->active_render_encoder endEncoding];
             ctx->active_render_encoder = nil;
             ctx->enc_state.reset();
+            ctx->iris_draw_active = false;
         }
 
         const uint32_t src_mip_w = std::max(1u, static_cast<uint32_t>(src.width >> mip_level));
@@ -2392,3 +2587,38 @@ void metality_cmd_copy_texture_region(
 }
 
 } // extern "C"
+
+namespace metality {
+
+id<MTLTexture> lookup_ctx_texture(MetalityContext* ctx, MetalityTextureHandle handle) {
+    __unsafe_unretained id<MTLTexture> tex = nil;
+    if (fast_lookup_texture(ctx, handle, tex)) {
+        return tex;
+    }
+    return nil;
+}
+
+id<MTLSamplerState> lookup_ctx_sampler(MetalityContext* ctx, MetalitySamplerHandle handle) {
+    __unsafe_unretained id<MTLSamplerState> samp = nil;
+    if (fast_lookup_sampler(ctx, handle, samp)) {
+        return samp;
+    }
+    return nil;
+}
+
+id<MTLBuffer> lookup_ctx_buffer(MetalityContext* ctx, MetalityBufferHandle handle) {
+    __unsafe_unretained id<MTLBuffer> buf = nil;
+    if (fast_lookup_buffer(ctx, handle, buf)) {
+        return buf;
+    }
+    return nil;
+}
+
+id<MTLLibrary> lookup_ctx_library(MetalityContext* ctx, MetalityShaderHandle handle) {
+    if (!ctx || handle == 0) return nil;
+    std::lock_guard<std::mutex> lock(ctx->resource_mutex);
+    auto it = ctx->shader_libraries.find(handle);
+    return it != ctx->shader_libraries.end() ? it->second.library : nil;
+}
+
+} // namespace metality

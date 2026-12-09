@@ -41,8 +41,9 @@ v<MAJOR>.<MINOR>.<PATCH>[-<stage>.<N>]
 | **Meteor Zenith 光影包** | `meteor-zenith-<PACK_VERSION>.zip` | `meteor-zenith-0.1.0-beta.1.zip` |
 | **TypeScript SDK** | `@metality/sdk@<SDK_VERSION>` | `0.1.0-beta.1` |
 
-> **版本獨立與 API 穩定原則**：
+> **版本獨立與對外契約原則（詳見 [SHADER_ABI.md](./SHADER_ABI.md)）**：
 > - **引擎與官方光影包各自獨立疊代**：各自推進 `mod_version` 與 `pack.json`（只有在重大整合里程碑時才同步出整合包）。
+> - **以 `shaderAbi` 保障跨版本長期相容**：所有光影包透過 `pack.json` 的 `shaderAbi`（自 `0.1.0-beta.2` 起建立穩定基線 `shaderAbi: 2`）與 `import metality;` / `@metality/sdk` 對外標準與引擎對接。**`0.1.0-beta.1`（歷史 ABI v1）已歸檔，不再保證與 Beta 2+ 雙向相容**；自 `0.1.0-beta.2` 起，同一 ABI 內的引擎更新均須對既有的 ABI v2 光影包維持向後相容。
 > - **`api_version` 與 `mod_version` 分離**：`gradle.properties` 中的 `api_version` 只在 `:api` 對外介面實際變更時才升版。當引擎修 Bug／優化升至 `0.1.0-beta.2` 且 `api_version` 仍維持 `0.1.0-beta.1` 時，GitHub Release **僅上傳玩家用 `metality-mc26.3-*.jar`**，並在 Release Notes 標註相容的 `api_version`（開發者直接沿用原版或透過 Gradle/JitPack 引用即可）。
 
 ---
@@ -104,12 +105,13 @@ metality/
 ## 4. 標準發版流程（Release SOP）
 
 1. 更新版本號：
-   - 引擎：`gradle.properties`（`mod_version`）、`native/src/metality_c_api.mm`、`native/CMakeLists.txt`、`sdk/package.json`
-   - 光影：`shaderpacks/meteor-dusk/pack.json` & `pack.ts`、`shaderpacks/meteor-zenith/pack.json` & `pack.ts`
+   - 引擎：`gradle.properties`（`mod_version`）、`native/CMakeLists.txt`、`sdk/package.json`（`core/build.gradle.kts` 會自動將 `mod_version` 同步注入 CMake 與 `metality-engine.properties`）。
+   - 光影：`shaderpacks/meteor-dusk/pack.json` & `pack.ts`、`shaderpacks/meteor-zenith/pack.json` & `pack.ts`（確認 `"shaderAbi": 2` 與 `"engineMinVersion"` 符合 [SHADER_ABI.md](./SHADER_ABI.md)）。
 2. 更新 `CHANGELOG.md` 紀錄本次變更。
-3. 執行一鍵打包與驗證腳本：
+3. 執行對外介面契約檢查與一鍵打包腳本：
    ```bash
-   ./scripts/release.sh 0.1.0-beta.1
+   ./scripts/verify_abi_contract.sh
+   ./scripts/release.sh 0.1.0-beta.2
    ```
-   腳本會自動驗證雙光影包共享 shader 一致性、編譯原生核心與 Gradle 模組、執行測試、封裝 `.zip` 光影包、產生 `SHA256SUMS.txt` 並歸檔至 `releases/`。
+   腳本會先檢查 ABI v2 介面契約與雙光影包共享 shader 一致性，再編譯原生核心與 Gradle 模組、執行全套測試、封裝 `.zip` 光影包、產生 `SHA256SUMS.txt` 並歸檔至 `releases/`。
 4. （本機遊玩測試）將 `releases/bundles/v<VERSION>/metality-mc26.3-<VERSION>.jar` 替換舊版 JAR 放入 PrismLauncher `mods/`（移除舊版 `metality-mc26.3-*.jar` 以免 Fabric 重複載入），並同步光影包至 `shaderpacks/`。

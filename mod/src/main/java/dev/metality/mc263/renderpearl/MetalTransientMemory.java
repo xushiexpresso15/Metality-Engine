@@ -4,6 +4,9 @@ import com.mojang.renderpearl.api.buffers.GpuBuffer;
 import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
 import com.mojang.renderpearl.api.buffers.TransientMemory;
 import dev.metality.backend.MetalGpuDevice;
+import dev.metality.mc263.bench.MetalityFrameProfiler;
+import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
@@ -82,6 +85,9 @@ public final class MetalTransientMemory implements TransientMemory {
                 if (s == ringSlabs[frameCursor]) {
                     currentSlabDirty = true;
                 }
+                if (MetalityFrameProfiler.ENABLED) {
+                    MetalityFrameProfiler.recordTransientAlloc(safeSize, false);
+                }
                 return s.buffer().slice(alignedOff, safeSize);
             }
         }
@@ -93,10 +99,14 @@ public final class MetalTransientMemory implements TransientMemory {
         MetalPearlBuffer pearlBuf = new MetalPearlBuffer(nativeBuf, usage, slabSize);
         Slab fresh = new Slab(pearlBuf, slabSize, new long[]{safeSize});
         activeSlabs.add(fresh);
+        boolean overflow = (ringSlabs[frameCursor] != null);
         if (slabSize == DEFAULT_SLAB_BYTES && ringSlabs[frameCursor] == null) {
             ringSlabs[frameCursor] = fresh;
             ringLastFrameIds[frameCursor] = 0L;
             currentSlabDirty = true;
+        }
+        if (MetalityFrameProfiler.ENABLED) {
+            MetalityFrameProfiler.recordTransientAlloc(safeSize, overflow);
         }
         return pearlBuf.slice(0L, safeSize);
     }
@@ -124,6 +134,24 @@ public final class MetalTransientMemory implements TransientMemory {
     @Override
     public GpuBufferSlice uploadStaging(List<ByteBuffer> buffers, long alignment, int usage, long unused0, long unused1) {
         return uploadConcatenated(buffers, alignment);
+    }
+
+    public GpuBufferSlice uploadStagingSingle(ByteBuffer src, int len, long alignment) {
+        GpuBufferSlice slice = allocateSlice(len, alignment);
+        if (len > 0 && slice.buffer() instanceof MetalPearlBuffer buf) {
+            MemorySegment dstSeg = buf.nativeBuffer().cpuSegment();
+            long dstOff = slice.offset();
+            if (src.isDirect()) {
+                MemorySegment.copy(MemorySegment.ofBuffer(src), 0L, dstSeg, dstOff, len);
+            } else if (src.hasArray()) {
+                MemorySegment.copy(src.array(), src.arrayOffset() + src.position(), dstSeg, ValueLayout.JAVA_BYTE, dstOff, len);
+            } else {
+                ByteBuffer dup = src.duplicate();
+                dup.limit(dup.position() + len);
+                dstSeg.asSlice(dstOff, len).asByteBuffer().put(dup);
+            }
+        }
+        return slice;
     }
 
     @Override

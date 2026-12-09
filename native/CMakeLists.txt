@@ -40,12 +40,21 @@ set(METALITY_SOURCES
     src/slang_msl_bridge.mm
     src/aperture_pack_loader.mm
     src/iris_legacy_bridge.mm
+    src/iris_pipeline_executor.mm
     src/shader_composer.mm
     src/raytracing_scene.mm
     src/metality_c_api.mm
 )
 
+set(METALITY_ENGINE_VERSION "0.1.0-beta.2" CACHE STRING "Metality engine version")
+
 add_library(metality_native SHARED ${METALITY_SOURCES})
+
+target_compile_definitions(metality_native PRIVATE
+    METALITY_ENGINE_VERSION="${METALITY_ENGINE_VERSION}"
+    METALITY_SHADER_ABI_CURRENT=2u
+    METALITY_SHADER_ABI_MIN_SUPPORTED=2u
+)
 
 target_include_directories(metality_native
     PUBLIC

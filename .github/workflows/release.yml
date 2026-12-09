@@ -27,6 +27,8 @@ jobs:
           if ! command -v gradle >/dev/null 2>&1; then
             brew install gradle
           fi
+      - name: Verify ABI Contract
+        run: ./scripts/verify_abi_contract.sh
       - name: Build Native Core & Mod JAR
         run: |
           API_VERSION=$(grep -E '^api_version=' gradle.properties | cut -d'=' -f2)

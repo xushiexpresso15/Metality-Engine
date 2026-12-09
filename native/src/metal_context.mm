@@ -92,6 +92,11 @@ void metality_context_destroy(MetalityContext* ctx) {
         if (ctx->frame_event && ctx->current_frame_id > 0) {
             [ctx->frame_event waitUntilSignaledValue:ctx->current_frame_id timeoutMS:2000];
         }
+        for (size_t i = 0; i < MetalityContextImpl::kTexStagingSlots; ++i) {
+            ctx->tex_staging_ring[i] = nil;
+            ctx->tex_staging_off[i] = 0u;
+            ctx->tex_staging_cap[i] = 0u;
+        }
         ctx->retired_buffers.clear();
         ctx->retired_textures.clear();
         ctx->live_buffers.clear();

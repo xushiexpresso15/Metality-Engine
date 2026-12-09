@@ -3,6 +3,7 @@ plugins {
 }
 
 val cmakeBin = if (file("/opt/homebrew/bin/cmake").exists()) "/opt/homebrew/bin/cmake" else "cmake"
+val engineVersion = rootProject.property("mod_version") as String
 
 java {
     toolchain {
@@ -27,6 +28,7 @@ val nativeSrcDir = rootProject.file("native")
 val nativeBuildDir = layout.buildDirectory.dir("cmake-native")
 
 val configureNativeMetalCore by tasks.registering(Exec::class) {
+    inputs.property("engineVersion", engineVersion)
     inputs.dir(nativeSrcDir.resolve("include"))
     inputs.dir(nativeSrcDir.resolve("src"))
     inputs.file(nativeSrcDir.resolve("CMakeLists.txt"))
@@ -36,7 +38,8 @@ val configureNativeMetalCore by tasks.registering(Exec::class) {
         cmakeBin,
         "-S", nativeSrcDir.absolutePath,
         "-B", nativeBuildDir.get().asFile.absolutePath,
-        "-DCMAKE_BUILD_TYPE=Release"
+        "-DCMAKE_BUILD_TYPE=Release",
+        "-DMETALITY_ENGINE_VERSION=$engineVersion"
     )
 }
 
@@ -56,6 +59,10 @@ val buildNativeMetalCore by tasks.registering(Exec::class) {
 
 tasks.processResources {
     dependsOn(buildNativeMetalCore)
+    inputs.property("engineVersion", engineVersion)
+    filesMatching("metality-engine.properties") {
+        expand("engineVersion" to engineVersion)
+    }
     from(nativeBuildDir.map { it.file("libmetality_native.dylib") }) {
         into("natives/macos-arm64")
     }

@@ -63,11 +63,29 @@ tasks.test {
 loom {
     runs {
         named("client") {
-            vmArgs(
+            val clientVmArgs = mutableListOf(
                 "--enable-native-access=ALL-UNNAMED",
                 "-Dmetality.enableEdr=true",
                 "-Dmetality.enableRenderPearlBackend=true"
             )
+            listOf("metalityProfileFrames", "metalityAutoBench", "metalityBenchPhase", "metalityBenchCave", "metalityBenchRefl", "metalityBenchGlass", "metalityBenchVisualTour", "metalityShaderPack").forEach { prop ->
+                val v = findProperty(prop)?.toString()?.trim()
+                if (!v.isNullOrEmpty()) {
+                    val sysKey = when (prop) {
+                        "metalityProfileFrames" -> "metality.profileFrames"
+                        "metalityAutoBench" -> "metality.autoBench"
+                        "metalityBenchPhase" -> "metality.benchPhase"
+                        "metalityBenchCave" -> "metality.benchCave"
+                        "metalityBenchRefl" -> "metality.benchRefl"
+                        "metalityBenchGlass" -> "metality.benchGlass"
+                        "metalityBenchVisualTour" -> "metality.benchVisualTour"
+                        "metalityShaderPack" -> "metality.shaderpack"
+                        else -> prop
+                    }
+                    clientVmArgs.add("-D$sysKey=$v")
+                }
+            }
+            vmArgs(*clientVmArgs.toTypedArray())
         }
     }
 }

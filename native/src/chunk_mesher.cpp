@@ -243,9 +243,9 @@ bool metality_mesh_chunk_section_neon(
                         continue;
                     }
 
-                    // 半透明同材質內部接縫剔除（水鄰接水、同色玻璃鄰接同色玻璃不畫內側面）
+                    // 半透明同材質內部接縫剔除（水鄰接水、熔岩鄰接熔岩、同色玻璃鄰接同色玻璃不畫內側面）
                     const uint16_t neighbor_mat_id = blocks[p_idx(npx, npy, npz)];
-                    if (mat.layer == METALITY_LAYER_TRANSLUCENT && neighbor_mat_id == mat_id) {
+                    if ((mat.layer == METALITY_LAYER_TRANSLUCENT || mat.wave_tag == 4) && neighbor_mat_id == mat_id) {
                         continue;
                     }
 

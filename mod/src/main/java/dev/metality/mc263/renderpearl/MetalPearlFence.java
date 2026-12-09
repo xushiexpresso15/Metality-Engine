@@ -2,6 +2,7 @@ package dev.metality.mc263.renderpearl;
 
 import com.mojang.renderpearl.api.commands.GpuFence;
 import dev.metality.backend.MetalGpuDevice;
+import dev.metality.mc263.bench.MetalityFrameProfiler;
 
 /**
  * 基於 MTLSharedEvent frameId 之 RenderPearl GPU Fence 實作。
@@ -24,6 +25,7 @@ public final class MetalPearlFence implements GpuFence {
         if (signaled || closed) {
             return true;
         }
+        long t0 = MetalityFrameProfiler.ENABLED ? System.nanoTime() : 0L;
         MetalGpuDevice metalDevice = deviceBackend.metalDevice();
         if (metalDevice.isFrameOpen() && targetFrameId >= metalDevice.activeFrameId()) {
             if (timeoutNs == 0L) {
@@ -37,6 +39,9 @@ public final class MetalPearlFence implements GpuFence {
         boolean ok = metalDevice.waitFrameComplete(targetFrameId, timeoutMs);
         if (ok) {
             signaled = true;
+        }
+        if (MetalityFrameProfiler.ENABLED) {
+            MetalityFrameProfiler.recordFenceAwait(System.nanoTime() - t0);
         }
         return ok;
     }

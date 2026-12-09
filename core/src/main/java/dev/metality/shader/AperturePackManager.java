@@ -96,6 +96,7 @@ public final class AperturePackManager implements ShaderPackService, AutoCloseab
             float internalScale,
             Map<String, String> optionOverrides
     ) {
+        ShaderPackCompatibility.verifyOrThrow(packRootDir, ShaderPackFormat.APERTURE_TS);
         unloadPack();
         MetalityFFM.LoadedShaderPack loaded = device.ffm().loadShaderPack(
                 device.nativeContext(),
@@ -226,6 +227,18 @@ public final class AperturePackManager implements ShaderPackService, AutoCloseab
             return activeInfo;
         }
         return loadPack(currentPackDir, currentScreenW, currentScreenH, currentInternalScale, merged);
+    }
+
+    public synchronized void setTranslucentLayer(MetalGpuTexture color, MetalGpuTexture depth) {
+        if (MemorySegment.NULL.equals(activePackHandle)) {
+            return;
+        }
+        device.ffm().packSetTranslucentLayer(
+                device.nativeContext(),
+                activePackHandle,
+                color != null ? color.handle() : 0L,
+                depth != null ? depth.handle() : 0L
+        );
     }
 
     public synchronized boolean executeActivePack(
