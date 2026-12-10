@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Metality Engine &amp; Meteor Shader · Native Apple Metal for Minecraft 26.3</title>
-  <meta name="description" content="Metality Engine brings native Apple Silicon Metal rendering, built-in Connected Glass, MetalFX upscaling, and Meteor Dusk / Zenith shaders to Minecraft 26.3.">
+  <meta name="description" content="Native Apple Metal rendering engine and Meteor shaders for Minecraft 26.3 on Mac.">
   <meta property="og:title" content="Metality Engine &amp; Meteor Shader">
   <meta property="og:description" content="Native Apple Metal rendering and ray-traced shaders for Minecraft 26.3 on macOS.">
   <meta property="og:type" content="website">
@@ -65,7 +65,7 @@
       <div class="hero-content">
         <h1 class="hero-title">Metality</h1>
         <p class="hero-subtitle" data-i18n="hero.subtitle">
-          Native Apple Metal rendering for Minecraft 26.3. Higher frame rates, cooler thermals, built-in Connected Glass, and ray-traced shaders.
+          Native Apple Metal rendering for Minecraft on Mac. Higher FPS, less heat.
         </p>
         <div class="cta-group">
           <a class="cta-primary" href="https://www.curseforge.com/minecraft/mc-mods/metality-engine" target="_blank" rel="noopener" data-i18n="hero.ctaCurse">Download on CurseForge</a>
@@ -79,25 +79,25 @@
         <div class="engine-copy">
           <h2 class="section-heading" data-i18n="engine.heading">Built on Metal, not OpenGL</h2>
           <p class="body-prose" data-i18n="engine.summary">
-            Metality replaces Minecraft's legacy OpenGL layer with a native Apple Silicon Metal 3/4 pipeline, pairing an UMA zero-copy chunk architecture, ARM NEON 16-byte quad-pulling mesher, and GPU ICB culling with dual-sided cascade shadow rasterization that stops deep cave light leaks.
+            Replaces Minecraft's OpenGL with Apple Metal for smoother, cooler gameplay on Apple Silicon.
           </p>
 
           <ul class="feature-list">
             <li class="feature-item">
               <h3 data-i18n="engine.f1.title">Native Metal Rendering</h3>
-              <p data-i18n="engine.f1.desc">Runs directly on Apple Silicon GPUs for faster frame pacing and lower battery drain on macOS 15 or newer.</p>
+              <p data-i18n="engine.f1.desc">Runs directly on your Mac's GPU.</p>
             </li>
             <li class="feature-item">
-              <h3 data-i18n="engine.f2.title">Built-in Connected Glass</h3>
-              <p data-i18n="engine.f2.desc">Procedural 47-tile CTM and inner-edge pane culling across all 35 glass blocks and panes, adapting to custom resource packs with F3+T hot reload.</p>
+              <h3 data-i18n="engine.f2.title">Connected Glass</h3>
+              <p data-i18n="engine.f2.desc">Glass blocks and panes join into one clean surface, with or without shaders.</p>
             </li>
             <li class="feature-item">
               <h3 data-i18n="engine.f3.title">MetalFX Upscaling</h3>
-              <p data-i18n="engine.f3.desc">Spatial and temporal MetalFX reconstruction keeps Retina displays sharp while pushing frame rates higher.</p>
+              <p data-i18n="engine.f3.desc">More FPS on Retina displays while keeping the image sharp.</p>
             </li>
             <li class="feature-item">
-              <h3 data-i18n="engine.f4.title">Modern Shader Packs</h3>
-              <p data-i18n="engine.f4.desc">Built for Meteor Dusk and Meteor Zenith alongside compatible Iris and Aperture shader packs.</p>
+              <h3 data-i18n="engine.f4.title">Shader Pack Support</h3>
+              <p data-i18n="engine.f4.desc">Works with Meteor Shader and compatible Iris shader packs.</p>
             </li>
           </ul>
         </div>
@@ -112,7 +112,7 @@
             alt="Stained glass panes casting colored light across a corridor rendered with Metality Engine and Meteor Zenith"
             loading="lazy"
           >
-          <figcaption data-i18n="engine.caption">Connected stained glass and colored ray-traced light transmission in Meteor Zenith.</figcaption>
+          <figcaption data-i18n="engine.caption">Meteor Zenith: colored light through stained glass.</figcaption>
         </figure>
       </div>
     </section>
@@ -125,7 +125,7 @@
             <div>
               <h2 class="section-heading" data-i18n="shader.heading">Two editions, one sky</h2>
               <p class="body-prose" data-i18n="shader.intro">
-                Meteor Shader shares its RGBA16F volumetric clouds, FP32 AgX tonemapping, full-resolution Milky Way, northern aurora, and four presets (LOW, MEDIUM, HIGH, ULTRA) across two tailored rendering paths.
+                Two editions with the same sky, clouds and night scenery, each with LOW to ULTRA presets.
               </p>
             </div>
           </div>
@@ -150,28 +150,24 @@
               alt="Meteor Dusk rendering northern aurora and stars above a Minecraft landscape"
               loading="lazy"
             >
-            <figcaption id="shader-img-caption" data-i18n="shader.dusk.caption">Meteor Dusk: northern aurora and balanced moonlight over open terrain.</figcaption>
+            <figcaption id="shader-img-caption" data-i18n="shader.dusk.caption">Meteor Dusk: aurora at night.</figcaption>
           </figure>
 
           <div class="shader-details">
             <h3 class="edition-name" id="edition-name">Meteor Dusk</h3>
-            <p class="edition-stat" id="edition-stat" data-i18n="shader.dusk.stat">~200 FPS (4.99 ms) at 3024×1842 ULTRA on M4 Max</p>
+            <p class="edition-stat" id="edition-stat" data-i18n="shader.dusk.stat">~200 FPS on M4 Max (Retina, ULTRA)</p>
             <p class="body-prose" id="edition-desc" data-i18n="shader.dusk.desc">
-              Lightweight rasterized pipeline built for M1 and M2 Macs or maximum frame rate on higher tiers. Combines 2-cascade texel-snapped PCSS shadows, crisp 1.0x entity shadows, multi-direction GTAO + SSGI, and hierarchical screen-space reflections.
+              Lightweight and fast. Pick this for M1 / M2 Macs or maximum FPS.
             </p>
 
             <dl class="spec-list" id="edition-specs">
               <div class="spec-row">
-                <dt data-i18n="shader.spec.hardware">Recommended Mac</dt>
-                <dd id="spec-hardware" data-i18n="shader.dusk.hardware">Apple M1 / M2 or max FPS</dd>
+                <dt data-i18n="shader.spec.hardware">Best for</dt>
+                <dd id="spec-hardware" data-i18n="shader.dusk.hardware">M1 / M2, or anyone chasing max FPS</dd>
               </div>
               <div class="spec-row">
-                <dt data-i18n="shader.spec.lighting">Lighting &amp; Shadows</dt>
-                <dd id="spec-lighting" data-i18n="shader.dusk.lighting">2-Cascade PCSS, GTAO + SSGI, analytical soft-penumbra DDA point lights</dd>
-              </div>
-              <div class="spec-row">
-                <dt data-i18n="shader.spec.water">Water &amp; Interiors</dt>
-                <dd id="spec-water" data-i18n="shader.dusk.water">Hierarchical SSR, Beer-Lambert depth tint, sealed-room sky openness guard</dd>
+                <dt data-i18n="shader.spec.lighting">Highlights</dt>
+                <dd id="spec-lighting" data-i18n="shader.dusk.lighting">Soft shadows, ambient occlusion, reflections</dd>
               </div>
             </dl>
 
@@ -189,79 +185,79 @@
         <div class="section-intro">
           <h2 class="section-heading" data-i18n="gallery.heading">Captured in-game on Apple Silicon</h2>
           <p class="body-prose" data-i18n="gallery.subtitle">
-            Every frame below comes straight from Minecraft 26.3 running on Metality Engine. Select any frame to inspect it at full resolution.
+            Real in-game screenshots. Click any image to enlarge.
           </p>
         </div>
 
         <div class="gallery-grid" id="gallery-grid">
           <button class="gallery-card gallery-card--wide" type="button" data-full="assets/img/zenith-ocean.webp" data-caption-key="gal.zenithOcean">
             <img src="assets/img/zenith-ocean-sm.webp" width="800" height="487" alt="Meteor Zenith over open ocean with volumetric clouds" loading="lazy">
-            <span class="gallery-caption" data-i18n="gal.zenithOcean">Meteor Zenith · Ocean reflection &amp; volumetric clouds</span>
+            <span class="gallery-caption" data-i18n="gal.zenithOcean">Meteor Zenith · Ocean</span>
           </button>
 
           <button class="gallery-card" type="button" data-full="assets/img/dusk-milkyway.webp" data-caption-key="gal.duskMilkyway">
             <img src="assets/img/dusk-milkyway-sm.webp" width="800" height="487" alt="Meteor Dusk Milky Way and shooting stars at night" loading="lazy">
-            <span class="gallery-caption" data-i18n="gal.duskMilkyway">Meteor Dusk · 1.0x Milky Way &amp; shooting stars</span>
+            <span class="gallery-caption" data-i18n="gal.duskMilkyway">Meteor Dusk · Night sky</span>
           </button>
 
           <button class="gallery-card" type="button" data-full="assets/img/zenith-waterfall.webp" data-caption-key="gal.zenithWaterfall">
             <img src="assets/img/zenith-waterfall-sm.webp" width="800" height="487" alt="Meteor Zenith cave waterfall refracting lava light" loading="lazy">
-            <span class="gallery-caption" data-i18n="gal.zenithWaterfall">Meteor Zenith · Ray-traced water refraction &amp; lava</span>
+            <span class="gallery-caption" data-i18n="gal.zenithWaterfall">Meteor Zenith · Cave waterfall</span>
           </button>
 
           <button class="gallery-card" type="button" data-full="assets/img/dusk-chambers.webp" data-caption-key="gal.duskChambers">
             <img src="assets/img/dusk-chambers-sm.webp" width="800" height="487" alt="Meteor Dusk Trial Chambers copper PBR reflections" loading="lazy">
-            <span class="gallery-caption" data-i18n="gal.duskChambers">Meteor Dusk · Trial Chambers PBR copper</span>
+            <span class="gallery-caption" data-i18n="gal.duskChambers">Meteor Dusk · Trial Chambers</span>
           </button>
 
           <button class="gallery-card" type="button" data-full="assets/img/zenith-lantern.webp" data-caption-key="gal.zenithLantern">
             <img src="assets/img/zenith-lantern-sm.webp" width="800" height="487" alt="Meteor Zenith colored global illumination bounce with soul lantern" loading="lazy">
-            <span class="gallery-caption" data-i18n="gal.zenithLantern">Meteor Zenith · 1-bounce colored GI &amp; soul lantern</span>
+            <span class="gallery-caption" data-i18n="gal.zenithLantern">Meteor Zenith · Lantern-lit cave</span>
           </button>
 
           <button class="gallery-card" type="button" data-full="assets/img/dusk-amethyst.webp" data-caption-key="gal.duskAmethyst">
             <img src="assets/img/dusk-amethyst-sm.webp" width="800" height="487" alt="Meteor Dusk amethyst geode interior" loading="lazy">
-            <span class="gallery-caption" data-i18n="gal.duskAmethyst">Meteor Dusk · Amethyst geode crystal glow</span>
+            <span class="gallery-caption" data-i18n="gal.duskAmethyst">Meteor Dusk · Amethyst geode</span>
           </button>
 
           <button class="gallery-card" type="button" data-full="assets/img/dusk-monument.webp" data-caption-key="gal.duskMonument">
             <img src="assets/img/dusk-monument-sm.webp" width="800" height="487" alt="Meteor Dusk underwater ocean monument" loading="lazy">
-            <span class="gallery-caption" data-i18n="gal.duskMonument">Meteor Dusk · Beer-Lambert ocean monument</span>
+            <span class="gallery-caption" data-i18n="gal.duskMonument">Meteor Dusk · Ocean monument</span>
           </button>
 
           <button class="gallery-card gallery-card--wide" type="button" data-full="assets/img/dusk-end-dragon.webp" data-caption-key="gal.duskEndDragon">
             <img src="assets/img/dusk-end-dragon-sm.webp" width="800" height="487" alt="Meteor Dusk The End with Gargantua black hole and Ender Dragon" loading="lazy">
-            <span class="gallery-caption" data-i18n="gal.duskEndDragon">Meteor Dusk · The End Gargantua black hole</span>
+            <span class="gallery-caption" data-i18n="gal.duskEndDragon">Meteor Dusk · The End</span>
           </button>
 
           <button class="gallery-card" type="button" data-full="assets/img/dusk-lava-cave.webp" data-caption-key="gal.duskLavaCave">
             <img src="assets/img/dusk-lava-cave-sm.webp" width="800" height="487" alt="Meteor Dusk cave with waterfall and lava fall" loading="lazy">
-            <span class="gallery-caption" data-i18n="gal.duskLavaCave">Meteor Dusk · Soft-penumbra cave lava fall</span>
+            <span class="gallery-caption" data-i18n="gal.duskLavaCave">Meteor Dusk · Lava cave</span>
           </button>
 
           <button class="gallery-card" type="button" data-full="assets/img/dusk-nether.webp" data-caption-key="gal.duskNether">
             <img src="assets/img/dusk-nether-sm.webp" width="800" height="487" alt="Meteor Dusk Nether volumetric fog and magma" loading="lazy">
-            <span class="gallery-caption" data-i18n="gal.duskNether">Meteor Dusk · Volumetric Nether atmosphere</span>
+            <span class="gallery-caption" data-i18n="gal.duskNether">Meteor Dusk · Nether</span>
           </button>
 
           <button class="gallery-card" type="button" data-full="assets/img/dusk-soulsand.webp" data-caption-key="gal.duskSoulsand">
             <img src="assets/img/dusk-soulsand-sm.webp" width="800" height="487" alt="Meteor Dusk Soulsand Valley with blue soul fire" loading="lazy">
-            <span class="gallery-caption" data-i18n="gal.duskSoulsand">Meteor Dusk · Soulsand Valley cyan mist</span>
+            <span class="gallery-caption" data-i18n="gal.duskSoulsand">Meteor Dusk · Soul Sand Valley</span>
           </button>
 
           <button class="gallery-card" type="button" data-full="assets/img/dusk-ocean.webp" data-caption-key="gal.duskOcean">
             <img src="assets/img/dusk-ocean-sm.webp" width="800" height="487" alt="Meteor Dusk boat on sunlit ocean waves" loading="lazy">
-            <span class="gallery-caption" data-i18n="gal.duskOcean">Meteor Dusk · Sunlit ocean waves &amp; reflections</span>
+            <span class="gallery-caption" data-i18n="gal.duskOcean">Meteor Dusk · Sunny ocean</span>
           </button>
 
           <button class="gallery-card" type="button" data-full="assets/img/dusk-end-chorus.webp" data-caption-key="gal.duskEndChorus">
             <img src="assets/img/dusk-end-chorus-sm.webp" width="800" height="487" alt="Meteor Dusk Chorus forest under the End black hole" loading="lazy">
-            <span class="gallery-caption" data-i18n="gal.duskEndChorus">Meteor Dusk · Chorus islands in The End</span>
+            <span class="gallery-caption" data-i18n="gal.duskEndChorus">Meteor Dusk · Chorus forest</span>
           </button>
 
           <button class="gallery-card" type="button" data-full="assets/img/zenith-corridor.webp" data-caption-key="gal.zenithCorridor">
             <img src="assets/img/zenith-corridor-sm.webp" width="800" height="487" alt="Meteor Zenith corridor with colored stained glass light" loading="lazy">
-            <span class="gallery-caption" data-i18n="gal.zenithCorridor">Meteor Zenith · Stained glass light transmission</span>
+            <span class="gallery-caption" data-i18n="gal.zenithCorridor">Meteor Zenith · Stained glass</span>
           </button>
         </div>
       </div>
@@ -271,9 +267,9 @@
       <div class="container">
         <div class="perf-header">
           <div>
-            <h2 class="section-heading" data-i18n="perf.heading">Measured frame rates across every dimension</h2>
+            <h2 class="section-heading" data-i18n="perf.heading">Smooth in every world</h2>
             <p class="body-prose" data-i18n="perf.subtitle">
-              Pipelined 17-pass GPU frame rates at 1920×1080 alongside native Retina 3024×1842 ULTRA gameplay on Apple M4 Max.
+              Average FPS at 1080p on Apple M4 Max.
             </p>
           </div>
           <div class="perf-headlines">
@@ -295,7 +291,7 @@
 
         <div class="bench-chart" id="bench-chart">
           <div class="bench-row">
-            <div class="bench-label" data-i18n="perf.sc1">Overworld Clear Day</div>
+            <div class="bench-label" data-i18n="perf.sc1">Clear day</div>
             <div class="bench-bars">
               <div class="bar-track"><div class="bar-fill bar-dusk" style="--w: 24.5%"></div><span class="bar-val">160.6 FPS</span></div>
               <div class="bar-track"><div class="bar-fill bar-zenith" style="--w: 18.2%"></div><span class="bar-val">119.0 FPS</span></div>
@@ -303,7 +299,7 @@
           </div>
 
           <div class="bench-row">
-            <div class="bench-label" data-i18n="perf.sc2">Golden Sunset (Godrays)</div>
+            <div class="bench-label" data-i18n="perf.sc2">Sunset</div>
             <div class="bench-bars">
               <div class="bar-track"><div class="bar-fill bar-dusk" style="--w: 24.3%"></div><span class="bar-val">159.3 FPS</span></div>
               <div class="bar-track"><div class="bar-fill bar-zenith" style="--w: 17.9%"></div><span class="bar-val">117.3 FPS</span></div>
@@ -311,7 +307,7 @@
           </div>
 
           <div class="bench-row">
-            <div class="bench-label" data-i18n="perf.sc3">Night (Aurora &amp; Milky Way)</div>
+            <div class="bench-label" data-i18n="perf.sc3">Night</div>
             <div class="bench-bars">
               <div class="bar-track"><div class="bar-fill bar-dusk" style="--w: 17.4%"></div><span class="bar-val">113.9 FPS</span></div>
               <div class="bar-track"><div class="bar-fill bar-zenith" style="--w: 13.1%"></div><span class="bar-val">85.7 FPS</span></div>
@@ -319,7 +315,7 @@
           </div>
 
           <div class="bench-row">
-            <div class="bench-label" data-i18n="perf.sc4">Rain Storm (Puddles &amp; Ripples)</div>
+            <div class="bench-label" data-i18n="perf.sc4">Rain</div>
             <div class="bench-bars">
               <div class="bar-track"><div class="bar-fill bar-dusk" style="--w: 17.2%"></div><span class="bar-val">112.8 FPS</span></div>
               <div class="bar-track"><div class="bar-fill bar-zenith" style="--w: 12.9%"></div><span class="bar-val">84.7 FPS</span></div>
@@ -327,7 +323,7 @@
           </div>
 
           <div class="bench-row">
-            <div class="bench-label" data-i18n="perf.sc5">Water &amp; Caustics Stress</div>
+            <div class="bench-label" data-i18n="perf.sc5">Water</div>
             <div class="bench-bars">
               <div class="bar-track"><div class="bar-fill bar-dusk" style="--w: 35.6%"></div><span class="bar-val">232.9 FPS</span></div>
               <div class="bar-track"><div class="bar-fill bar-zenith" style="--w: 14.4%"></div><span class="bar-val">94.6 FPS</span></div>
@@ -335,7 +331,7 @@
           </div>
 
           <div class="bench-row">
-            <div class="bench-label" data-i18n="perf.sc6">Cave (Ores &amp; Stained Glass)</div>
+            <div class="bench-label" data-i18n="perf.sc6">Cave</div>
             <div class="bench-bars">
               <div class="bar-track"><div class="bar-fill bar-dusk" style="--w: 25.9%"></div><span class="bar-val">169.4 FPS</span></div>
               <div class="bar-track"><div class="bar-fill bar-zenith" style="--w: 11.5%"></div><span class="bar-val">75.6 FPS</span></div>
@@ -343,7 +339,7 @@
           </div>
 
           <div class="bench-row">
-            <div class="bench-label" data-i18n="perf.sc7">The Nether (Volumetric)</div>
+            <div class="bench-label" data-i18n="perf.sc7">Nether</div>
             <div class="bench-bars">
               <div class="bar-track"><div class="bar-fill bar-dusk" style="--w: 100%"></div><span class="bar-val">655.1 FPS</span></div>
               <div class="bar-track"><div class="bar-fill bar-zenith" style="--w: 43.3%"></div><span class="bar-val">283.6 FPS</span></div>
@@ -351,7 +347,7 @@
           </div>
 
           <div class="bench-row">
-            <div class="bench-label" data-i18n="perf.sc8">The End (Gargantua Black Hole)</div>
+            <div class="bench-label" data-i18n="perf.sc8">The End</div>
             <div class="bench-bars">
               <div class="bar-track"><div class="bar-fill bar-dusk" style="--w: 89.0%"></div><span class="bar-val">583.0 FPS</span></div>
               <div class="bar-track"><div class="bar-fill bar-zenith" style="--w: 37.1%"></div><span class="bar-val">243.3 FPS</span></div>
@@ -360,7 +356,7 @@
         </div>
 
         <p class="bench-footnote" data-i18n="perf.footnote">
-          Source: Metality native engine benchmark harness (1920×1080 17-pass pipeline, Apple M4 Max) and v0.1.0-beta.1 release benchmarks at 3024×1842 ULTRA.
+          Measured on Apple M4 Max.
         </p>
       </div>
     </section>
@@ -370,7 +366,7 @@
         <div class="install-left">
           <h2 class="section-heading" data-i18n="install.heading">Ready in three steps</h2>
           <p class="body-prose" data-i18n="install.subtitle">
-            Requires an Apple Silicon Mac (M1 to M5), macOS 15.0 or newer, Minecraft 26.3, Fabric Loader 0.19.5+, Fabric API, and Java 25.
+            You need an Apple Silicon Mac, macOS 15+, Minecraft 26.3 with Fabric Loader and Fabric API, and Java 25.
           </p>
           <img
             class="collab-art"
@@ -389,7 +385,7 @@
             <span class="step-num">1</span>
             <div>
               <h3 data-i18n="install.s1.title">Install Metality Engine</h3>
-              <p data-i18n="install.s1.desc">Download the latest Metality Engine JAR from CurseForge or GitHub Releases and place it in your Minecraft mods folder alongside Fabric API.</p>
+              <p data-i18n="install.s1.desc">Put the JAR in your mods folder together with Fabric API.</p>
               <div class="cta-group cta-group--compact">
                 <a class="cta-primary" href="https://www.curseforge.com/minecraft/mc-mods/metality-engine" target="_blank" rel="noopener" data-i18n="hero.ctaCurse">Download on CurseForge</a>
                 <a class="cta-secondary" href="https://github.com/xushiexpresso15/Metality-Engine/releases" target="_blank" rel="noopener" data-i18n="hero.ctaGithub">GitHub Releases</a>
@@ -400,7 +396,7 @@
             <span class="step-num">2</span>
             <div>
               <h3 data-i18n="install.s2.title">Add Meteor Shader</h3>
-              <p data-i18n="install.s2.desc">Download Meteor Dusk or Meteor Zenith from CurseForge or the Meteor Shader Releases page and drop the zip file into your shaderpacks folder or drag it onto the game window.</p>
+              <p data-i18n="install.s2.desc">Put the zip in your shaderpacks folder.</p>
               <div class="cta-group cta-group--compact">
                 <a class="cta-primary" href="https://www.curseforge.com/minecraft/shaders/meteor-shader" target="_blank" rel="noopener" data-i18n="shader.ctaCurse">Download on CurseForge</a>
                 <a class="cta-secondary" href="https://github.com/xushiexpresso15/Meteor-shader/releases" target="_blank" rel="noopener" data-i18n="shader.ctaGithub">GitHub Releases</a>
@@ -410,8 +406,8 @@
           <li class="step-item">
             <span class="step-num">3</span>
             <div>
-              <h3 data-i18n="install.s3.title">Configure in Video Settings</h3>
-              <p data-i18n="install.s3.desc">Launch Minecraft 26.3, open Video Settings to toggle MetalFX upscaling or Connected Glass, and press O to pick your shader pack and preset.</p>
+              <h3 data-i18n="install.s3.title">Turn it on</h3>
+              <p data-i18n="install.s3.desc">In game, press O to choose a shader. MetalFX and Connected Glass are in Video Settings.</p>
             </div>
           </li>
         </ol>
